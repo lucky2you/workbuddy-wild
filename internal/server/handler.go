@@ -156,6 +156,16 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) modelList() []map[string]any {
 	out := []map[string]any{}
+	synthetic := []provider.ModelInfo{
+		{ID: "auto-free", Name: "自动选最低费率模型（含免费）", ContextWindow: 0},
+		{ID: "auto-nofree", Name: "自动选最低费率收费模型", ContextWindow: 0},
+	}
+	for _, s := range synthetic {
+		entry := map[string]any{"id": s.ID, "object": "model", "created": 1753600000, "owned_by": "synthetic"}
+		entry["name"] = s.ID + "（" + s.Name + "）"
+		entry["annotation_supported"] = true
+		out = append(out, entry)
+	}
 	for _, k := range h.runtimeKinds() {
 		rt := h.cfg.Runtimes[k]
 		if rt.Pool == nil || len(rt.Pool.List()) == 0 { // 只暴露已接入账号的平台
@@ -429,8 +439,79 @@ func stripModelAnnotation(model string) string {
 	return strings.TrimSpace(s[:cut])
 }
 
+// resolveAutoModel 处理合成模型 auto-free / auto-nofree：跨所有已接入平台
+// 选出费率最低的具体模型，返回解析好的 Runtime 与模型名（走现有链路）。
+//
+// 选路规则（与用户对齐）：
+//   - auto-free   = 全平台选【费率最低】的模型，收费/免费（0 倍率）都算
+//   - auto-nofree = 全平台【忽略免费模型】，只在收费（>0 倍率）里选费率最低
+//   - 未知倍率（nil）排最后：仅当没有明确费率模型可选时才被选中
+//   - 同费率 = 先到先得（不保证）
+//
+// 返回 nil 表示该模型名不是合成模型，交由 caller 走普通 workbuddy/<m> 路径。
+func (h *Handler) resolveAutoModel(model string) (*Runtime, string, error) {
+	var includeFree bool
+	switch model {
+	case "auto-free":
+		includeFree = true
+	case "auto-nofree":
+		includeFree = false
+	default:
+		return nil, "", nil
+	}
+	type cand struct {
+		rt   *Runtime
+		name string
+		mult *float64
+	}
+	var best *cand
+	// 先收起所有平台（含"无任何接入账号"平台隐式跳过），遍历它们的模型清单。
+	for _, k := range h.runtimeKinds() {
+		rt := h.cfg.Runtimes[k]
+		if rt == nil || rt.Pool == nil || rt.Upstream == nil {
+			continue
+		}
+		infos := h.fetchRuntimeModels(rt)
+		if len(infos) == 0 {
+			infos = rt.StaticModels
+		}
+		for _, mi := range infos {
+			c := &cand{rt: rt, name: mi.ID, mult: mi.CreditMultiplier}
+			if !includeFree && c.mult != nil && *c.mult == 0 {
+				continue // auto-nofree 跳过免费
+			}
+			if best == nil {
+				best = c
+				continue
+			}
+			// 排序键：明确费率（nil=未知排最后）
+			rank := func(m *float64) int {
+				if m == nil {
+					return 1
+				}
+				return 0
+			}
+			cr, br := rank(c.mult), rank(best.mult)
+			if cr < br || (cr == br && c.mult != nil && multLess(c.mult, best.mult)) {
+				best = c
+			}
+		}
+	}
+	if best == nil {
+		return nil, "", fmt.Errorf("auto model %q: no candidate model available", model)
+	}
+	return best.rt, best.name, nil
+}
+
+// multLess 比较两个明确倍率（非 nil 才可调用），值小者优先。
+func multLess(a, b *float64) bool { return *a < *b }
+
 func (h *Handler) runtimeForModel(model string) (*Runtime, string, error) {
 	raw := strings.TrimSpace(model)
+	// 合成模型 auto-free / auto-nofree：无平台前缀，先跨平台解析出具体模型。
+	if raw == "auto-free" || raw == "auto-nofree" {
+		return h.resolveAutoModel(raw)
+	}
 	parts := strings.SplitN(raw, "/", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return nil, "", fmt.Errorf("model must use explicit prefix: workbuddy/<model> or traework/<model>")

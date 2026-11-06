@@ -12,6 +12,7 @@ import (
 	"github.com/rockswang/workbuddy-wild/internal/auth"
 	"github.com/rockswang/workbuddy-wild/internal/pool"
 	"github.com/rockswang/workbuddy-wild/internal/provider"
+	"github.com/rockswang/workbuddy-wild/internal/traework"
 	"github.com/rockswang/workbuddy-wild/internal/upstream"
 )
 
@@ -231,8 +232,9 @@ func TestModelsDynamic(t *testing.T) {
 	var resp map[string]any
 	json.Unmarshal(rec.Body.Bytes(), &resp)
 	data := resp["data"].([]any)
-	if len(data) != 3 {
-		t.Fatalf("want 3 dynamic models, got %d: %v", len(data), data)
+	// 3 个动态模型 + 2 个合成模型（auto-free / auto-nofree）。
+	if len(data) != 5 {
+		t.Fatalf("want 3 dynamic + 2 synthetic models, got %d: %v", len(data), data)
 	}
 	ids := map[string]bool{}
 	for _, m := range data {
@@ -240,6 +242,9 @@ func TestModelsDynamic(t *testing.T) {
 	}
 	if !ids["workbuddy/dyn-model-a"] || !ids["workbuddy/glm-9.9"] {
 		t.Errorf("dynamic ids missing: %v", ids)
+	}
+	if !ids["auto-free"] || !ids["auto-nofree"] {
+		t.Errorf("synthetic auto models missing: %v", ids)
 	}
 
 	// 断言字段映射：maxInputTokens → context_length，maxOutputTokens → max_output_tokens
@@ -633,6 +638,186 @@ func TestChatCompletionsPlainModelStillWorks(t *testing.T) {
 	}
 	if gotModel != "glm-5.2" {
 		t.Fatalf("model=%q, want glm-5.2", gotModel)
+	}
+}
+
+// ---- 合成模型 auto-free / auto-nofree：跨平台自动选最低费率模型 ----
+//
+// 决策（已与用户对齐）：
+//   - auto-free   = 全平台选【费率最低】的模型，收费/免费（0 倍率）都算
+//   - auto-nofree = 全平台【忽略免费模型】，只在收费（>0 倍率）里选费率最低
+//   - 未知倍率（nil）排最后：仅当没有明确费率模型可选时才被选中
+//   - 同费率 = 先到先得（不保证）
+//   - auto-* 会出现在 /v1/models 里
+
+// fptr 返回 float64 指针（auto-* 选路需要显式传倍率）。
+func fptr64(v float64) *float64 { return &v }
+
+// autoModelsTestUp 构造一个 fake upstream Client，/models 返回给定模型列表，
+// chat 请求捕获发给上游的 model 名并返回 sseOK。
+func autoModelsTestUp(t *testing.T, modelsBody string, gotModel *string) *upstream.Client {
+	t.Helper()
+	return &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/console/enterprises/personal/models") {
+				return &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(modelsBody)),
+				}, nil
+			}
+			b, _ := io.ReadAll(r.Body)
+			var obj map[string]any
+			_ = json.Unmarshal(b, &obj)
+			*gotModel, _ = obj["model"].(string)
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseOK)),
+			}, nil
+		})},
+		ChatBaseCN:      "https://fake.example",
+		BillingBaseCN:   "https://fake.example",
+		ChatBaseGlobal:  "https://fake.example",
+		BillingBaseGlob: "https://fake.example",
+	}
+}
+
+// dualRuntimeHandler 构造 workbuddy + traework 双 Runtimes 的 Handler。
+// workbuddy 侧用 fake upstream.Client（FetchModels 走 personal/models），
+// traework 侧用 traework.Client（FetchModels 走 EpModels）。
+// 任一平台 upstream 为 nil 时跳过该平台（等价于单平台）。
+func dualRuntimeHandler(t *testing.T, wbUp *upstream.Client, trUp *traework.Client) *Handler {
+	t.Helper()
+	rts := map[provider.Kind]*Runtime{}
+	if wbUp != nil {
+		rts[provider.WorkBuddy] = &Runtime{
+			Kind:         provider.WorkBuddy,
+			Pool:         testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
+			Upstream:     wbUp,
+			StaticModels: WorkBuddyStaticModels(),
+		}
+	}
+	if trUp != nil {
+		rts[provider.TraeWork] = &Runtime{
+			Kind:         provider.TraeWork,
+			Pool:         testPoolWith(&auth.Auth{UID: "tu1", AccessToken: "tat1", ExpiresAt: 9999999999}),
+			Upstream:     trUp,
+			StaticModels: TraeWorkStaticModels(),
+		}
+	}
+	return NewHandler(Config{Runtimes: rts, MaxRotate: 1})
+}
+
+// TestAutoNofreePicksCheapestPaidAcrossPlatforms：auto-nofree 跨双平台忽略免费，
+// 只取收费模型中费率最低者。workbuddy 有免费 hy3 和 0.79 的 glm-5.2；
+// trae 有免费 free-model 和 0.2 的 Seed-2.1-Turbo。最低收费是 trae 的 0.2。
+func TestAutoNofreePicksCheapestPaidAcrossPlatforms(t *testing.T) {
+	wbBody := `{"code":0,"data":{"models":[
+		{"id":"glm-5.2","maxInputTokens":131072,"credits":"x0.79 credits"},
+		{"id":"hy3","maxInputTokens":65536,"credits":"x0.00 credits"},
+		{"id":"auto","maxInputTokens":256000}
+	],"agents":[{"name":"cli","models":["glm-5.2","hy3","auto"]}]}}`
+	var gotModel string
+	wbUp := autoModelsTestUp(t, wbBody, &gotModel)
+	trHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, traework.EpModels) {
+			_, _ = w.Write([]byte(`{"config_info_list":[
+			{"config_name":"free-model","display_config":{"display_name":"free"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0}}}"},
+			{"config_name":"Seed-2.1-Turbo","display_config":{"display_name":"Seed"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.2}}}"}
+		]}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, traework.EpChat) {
+			var obj map[string]any
+			b, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(b, &obj)
+			gotModel, _ = obj["model"].(string)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"index\":0}],\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer trHost.Close()
+	trup := traework.New()
+	trup.HTTP = trHost.Client()
+	trup.AgentHost = trHost.URL
+
+	h := dualRuntimeHandler(t, wbUp, trup)
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if gotModel != "Seed-2.1-Turbo" {
+		t.Fatalf("auto-nofree 应选 trae 收费最低 0.2 的 Seed-2.1-Turbo，实际发给上游=%q", gotModel)
+	}
+}
+
+// TestAutoFreePicksCheapestIncludingFree：auto-free 跨双平台含免费模型选最低。
+// workbuddy 有免费 hy3(0)；trae 有免费 free-model(0)。两者费率同为 0，
+// 先到先得；但必须证明能选到免费模型（0 倍率），而非误排到最后或选收费。
+func TestAutoFreePicksCheapestIncludingFree(t *testing.T) {
+	// 清掉全局 workbuddy 动态模型缓存，避免被前面测试（TestModels*）的缓存污染。
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = nil
+	dynamicModelsCache.fetched = time.Time{}
+	dynamicModelsCache.lastFail = time.Time{}
+	dynamicModelsCache.Unlock()
+
+	wbBody := `{"code":0,"data":{"models":[
+		{"id":"glm-5.2","maxInputTokens":131072,"credits":"x0.79 credits"},
+		{"id":"hy3","maxInputTokens":65536,"credits":"x0.00 credits"}
+	],"agents":[{"name":"cli","models":["glm-5.2","hy3"]}]}}`
+	var gotModel string
+	wbUp := autoModelsTestUp(t, wbBody, &gotModel)
+	h := dualRuntimeHandler(t, wbUp, nil) // 只有 workbuddy，含免费 hy3 与收费 glm-5.2
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto-free","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if gotModel != "hy3" {
+		t.Fatalf("auto-free 应选免费 hy3(0 倍率)，实际发给上游=%q", gotModel)
+	}
+}
+
+// TestAutoUnknownMultiplierLast：未知倍率（nil）排最后——只有当没有其他明确
+// 费率模型可选时才会被选中。workbuddy 只有 auto(unknown) 与一个收费模型，
+// 因此 auto-nofree 应选收费模型而非未知倍率的 auto。
+func TestAutoUnknownMultiplierLast(t *testing.T) {
+	// 清掉全局 workbuddy 动态模型缓存，避免被前面测试的缓存污染。
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = nil
+	dynamicModelsCache.fetched = time.Time{}
+	dynamicModelsCache.lastFail = time.Time{}
+	dynamicModelsCache.Unlock()
+
+	wbBody := `{"code":0,"data":{"models":[
+		{"id":"glm-5.2","maxInputTokens":131072,"credits":"x0.5 credits"},
+		{"id":"auto","maxInputTokens":256000}
+	],"agents":[{"name":"cli","models":["glm-5.2","auto"]}]}}`
+	var gotModel string
+	wbUp := autoModelsTestUp(t, wbBody, &gotModel)
+	h := dualRuntimeHandler(t, wbUp, nil)
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if gotModel != "glm-5.2" {
+		t.Fatalf("auto-nofree 有明确收费模型 glm-5.2 时应优先，未知倍率的 auto 排最后，实际发给上游=%q", gotModel)
 	}
 }
 
