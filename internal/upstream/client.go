@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -293,6 +295,27 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 // ModelInfo 动态模型信息（含 maxInputTokens/maxOutputTokens）。
 type ModelInfo = provider.ModelInfo
 
+// parseCredits 把 WorkBuddy personal/models 的 credits 字段解析成倍率。
+// 真实形态两种："x0.11 credits" 与 "x0.05"（部分模型无后缀）。
+// 返回 *float64 表达三态：&0=真免费、&N=正常倍率、nil=上游没给/解析失败（未知）。
+// 上游未提供 / 非法 / 负数一律返回 nil，绝不瞎猜成 0（会把"未知"误报成"免费"）。
+func parseCredits(s string) *float64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	// 去掉可选的 'x' 前缀，以及可选的 " credits" 后缀
+	s = strings.TrimPrefix(s, "x")
+	if i := strings.IndexByte(s, ' '); i >= 0 {
+		s = s[:i]
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return nil
+	}
+	return &v
+}
+
 // FetchModels 调上游动态模型接口。
 // 字段名与上游实际返回对齐：maxInputTokens（非 contextWindow）、maxOutputTokens（非 maxTokens）。
 func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
@@ -324,6 +347,7 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 				Name            string `json:"name"`
 				MaxInputTokens  int64  `json:"maxInputTokens"`
 				MaxOutputTokens int64  `json:"maxOutputTokens"`
+				Credits         string `json:"credits"` // 倍率，如 "x0.11 credits"
 				Disabled        bool   `json:"disabled"`
 			} `json:"models"`
 			Agents []struct {
@@ -353,6 +377,7 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 		Name            string
 		MaxInputTokens  int64
 		MaxOutputTokens int64
+		Credits         string
 		Disabled        bool
 	}, len(env.Data.Models))
 	for _, m := range env.Data.Models {
@@ -361,8 +386,9 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 			Name            string
 			MaxInputTokens  int64
 			MaxOutputTokens int64
+			Credits         string
 			Disabled        bool
-		}{m.ID, m.Name, m.MaxInputTokens, m.MaxOutputTokens, m.Disabled}
+		}{m.ID, m.Name, m.MaxInputTokens, m.MaxOutputTokens, m.Credits, m.Disabled}
 	}
 	out := make([]ModelInfo, 0, len(cliIDs))
 	for _, id := range cliIDs {
@@ -371,10 +397,11 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 			continue
 		}
 		out = append(out, ModelInfo{
-			ID:            m.ID,
-			Name:          m.Name,
-			ContextWindow: m.MaxInputTokens,
-			MaxTokens:     m.MaxOutputTokens,
+			ID:               m.ID,
+			Name:             m.Name,
+			ContextWindow:    m.MaxInputTokens,
+			MaxTokens:        m.MaxOutputTokens,
+			CreditMultiplier: parseCredits(m.Credits),
 		})
 	}
 	if len(out) == 0 {

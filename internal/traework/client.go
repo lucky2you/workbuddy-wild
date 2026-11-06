@@ -351,6 +351,37 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 // 细分错误类别的（1005 → 长冷却 / 其余 → 账号无关的请求方错误）。
 const inBandEnvelopeFallback = `{"code":1005,"message":"solo error: insufficient plan/credit (event:error)","data":null}`
 
+// parseConsumptionRate 从 get_detail_param 的 display_contact_config 里取模型倍率。
+// ⚠️ 该字段是**内嵌 JSON 字符串**（不是对象），需二次 json.Unmarshal；
+// 主倍率在 consumption_rate.data.rate。activity_discount 里的折扣前后值是
+// 配置级信息、不一定是当前账号实扣，故不采用。
+// 返回 *float64 表达三态：&0=真免费、&N=正常倍率、nil=上游没给/解析失败（未知）。
+// 上游未提供 / 非法 / 负数一律返回 nil，绝不瞎猜成 0（会把"未知"误报成"免费"）。
+func parseConsumptionRate(s string) *float64 {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	var dcc struct {
+		ConsumptionRate struct {
+			Enable bool `json:"enable"`
+			Data   struct {
+				Rate *float64 `json:"rate"`
+			} `json:"data"`
+		} `json:"consumption_rate"`
+	}
+	if err := json.Unmarshal([]byte(s), &dcc); err != nil {
+		return nil
+	}
+	if dcc.ConsumptionRate.Data.Rate == nil {
+		return nil
+	}
+	v := *dcc.ConsumptionRate.Data.Rate
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return nil
+	}
+	return &v
+}
+
 func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 	// traework 上游 llm_utils_chat 强制 stream=true（见 PrepareBody），
 	// 所有模型均为流式模式；非流式请求由本地 Aggregate() 缓冲 SSE 后聚合。
@@ -372,6 +403,7 @@ func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 			DisplayConfig struct {
 				DisplayName string `json:"display_name"`
 			} `json:"display_config"`
+			DisplayContactConfig string `json:"display_contact_config"` // 内嵌 JSON 字符串，含倍率
 		} `json:"config_info_list"`
 	}
 	if err := json.Unmarshal(data, &resp); err != nil {
@@ -386,7 +418,11 @@ func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 			continue
 		}
 		seen[name] = true
-		out = append(out, provider.ModelInfo{ID: name, Name: cfg.DisplayConfig.DisplayName})
+		out = append(out, provider.ModelInfo{
+			ID:               name,
+			Name:             cfg.DisplayConfig.DisplayName,
+			CreditMultiplier: parseConsumptionRate(cfg.DisplayContactConfig),
+		})
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("models api returned empty list")

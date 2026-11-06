@@ -272,6 +272,61 @@ func TestModelsDynamic(t *testing.T) {
 	}
 }
 
+// TestModelsExposesCreditMultiplier 锁定 /v1/models 对倍率三态的处理：
+//   - 有明确倍率（含 0 = 免费）→ 输出 credit_multiplier
+//   - 上游没给 / 解析失败（未知）→ 不输出该字段（与"免费 0"严格区分）
+func TestModelsExposesCreditMultiplier(t *testing.T) {
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = nil
+	dynamicModelsCache.fetched = time.Time{}
+	dynamicModelsCache.lastFail = time.Time{}
+	dynamicModelsCache.Unlock()
+
+	body := `{"code":0,"data":{"models":[
+		{"id":"glm-5.2","maxInputTokens":131072,"credits":"x0.79 credits"},
+		{"id":"hy3","maxInputTokens":65536,"credits":"x0.00 credits"},
+		{"id":"bogus","maxInputTokens":65536,"credits":"free"},
+		{"id":"auto","maxInputTokens":256000}
+	],"agents":[{"name":"cli","models":["glm-5.2","hy3","bogus","auto"]}]}}`
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		return 200, body, false
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
+	if rec.Code != 200 {
+		t.Fatalf("code=%d", rec.Code)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("resp not json: %v", err)
+	}
+	data := resp["data"].([]any)
+	byID := map[string]map[string]any{}
+	for _, m := range data {
+		mm := m.(map[string]any)
+		byID[mm["id"].(string)] = mm
+	}
+	// 正常倍率
+	cm, ok := byID["workbuddy/glm-5.2"]["credit_multiplier"].(float64)
+	if !ok || cm != 0.79 {
+		t.Errorf("glm-5.2 credit_multiplier=%v want 0.79", byID["workbuddy/glm-5.2"]["credit_multiplier"])
+	}
+	// ★ 真正的 0 倍率（免费）必须输出 0，不能被当成"未知"省略
+	cm0, ok0 := byID["workbuddy/hy3"]["credit_multiplier"].(float64)
+	if !ok0 || cm0 != 0 {
+		t.Errorf("hy3(x0.00) 是真正免费 0 倍率，应输出 credit_multiplier=0，实际=%v", byID["workbuddy/hy3"]["credit_multiplier"])
+	}
+	// 解析失败 / 上游没给 → 未知，不输出该字段
+	if _, ok := byID["workbuddy/bogus"]["credit_multiplier"]; ok {
+		t.Errorf("credits 解析失败不应输出 credit_multiplier: %v", byID["workbuddy/bogus"])
+	}
+	if _, ok := byID["workbuddy/auto"]["credit_multiplier"]; ok {
+		t.Errorf("无 credits 字段不应输出 credit_multiplier: %v", byID["workbuddy/auto"])
+	}
+}
+
 func TestModelsDynamicFallsBackToStatic(t *testing.T) {
 	// 清缓存
 	dynamicModelsCache.Lock()

@@ -174,6 +174,12 @@ func (h *Handler) modelList() []map[string]any {
 			if mi.MaxTokens > 0 {
 				entry["max_output_tokens"] = mi.MaxTokens
 			}
+			// 上游模型倍率（相对基准的积分消耗系数）。
+			// nil = 上游未提供/解析失败（未知）→ 省略字段；
+			// 非 nil（含明确的 0 = 免费）→ 输出，绝不把免费误报成未知。
+			if mi.CreditMultiplier != nil {
+				entry["credit_multiplier"] = *mi.CreditMultiplier
+			}
 			// 说明该 id 支持在名称后追加人类可读备注（如「（倍率0.11x）」），
 			// 备注会在发给上游前自动剥离。客户端可选择展示给用户。
 			entry["name"] = id

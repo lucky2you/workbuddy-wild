@@ -75,6 +75,19 @@ type ModelInfo struct {
 	Name          string
 	ContextWindow int64
 	MaxTokens     int64
+
+	// CreditMultiplier 是该模型相对基准的积分消耗倍率，来自上游模型列表接口：
+	//   - WorkBuddy: personal/models 的 credits 字段，形如 "x0.11 credits"
+	//   - TraeWork:  get_detail_param 的 display_contact_config（内嵌 JSON 字符串）
+	//                里 consumption_rate.data.rate
+	//
+	// ★ 用指针表达三态，不可压成单个 float64：
+	//   - nil  = 上游没给 / 解析失败（未知）→ /v1/models 省略该字段
+	//   - &0   = 真正的 0 倍率（免费）→ /v1/models 输出 credit_multiplier: 0
+	//   - &N   = 正常倍率
+	// "免费 0" 与 "未知" 必须严格区分，否则会把免费模型误报成"倍率未知"。
+	// 这是展示用的相对倍率，不是最终扣费（可能受账号折扣影响）。
+	CreditMultiplier *float64
 }
 
 // Upstream 是 server/scheduler 依赖的最小上游能力集合。
