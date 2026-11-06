@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rockswang/workbuddy-wild/internal/auth"
 	"github.com/rockswang/workbuddy-wild/internal/pool"
 	"github.com/rockswang/workbuddy-wild/internal/provider"
 )
@@ -53,6 +54,65 @@ type Handler struct {
 	mux *http.ServeMux
 
 	apiMu sync.RWMutex // 保护 cfg.APIKey（面板可运行时修改）
+
+	// sessMu 保护 sessBind：会话 → 平台 → 账号 的内存亲和绑定。
+	// 同一 AGENT 会话（用请求体 user 字段标识）的所有请求优先复用同一账号，
+	// 不同会话尽量分散到不同账号。绑定仅存内存，重启后自动重新建立。
+	sessMu   sync.RWMutex
+	sessBind map[string]map[provider.Kind]string // [userID][kind] => accountUID
+}
+
+// bindAccount 记录 user 在该平台最近成功服务的账号。
+func (h *Handler) bindAccount(user string, kind provider.Kind, uid string) {
+	if user == "" {
+		return
+	}
+	h.sessMu.Lock()
+	defer h.sessMu.Unlock()
+	if h.sessBind == nil {
+		h.sessBind = map[string]map[provider.Kind]string{}
+	}
+	byKind := h.sessBind[user]
+	if byKind == nil {
+		byKind = map[provider.Kind]string{}
+		h.sessBind[user] = byKind
+	}
+	byKind[kind] = uid
+}
+
+// boundAccount 返回 user 在当前平台的绑定账号（无则空串）。
+func (h *Handler) boundAccount(user string, kind provider.Kind) string {
+	if user == "" {
+		return ""
+	}
+	h.sessMu.RLock()
+	defer h.sessMu.RUnlock()
+	byKind := h.sessBind[user]
+	if byKind == nil {
+		return ""
+	}
+	return byKind[kind]
+}
+
+// accountHealthy 判断账号是否可选（未禁用、未冷却）。
+func accountHealthy(p *pool.Pool, uid string) bool {
+	if uid == "" {
+		return false
+	}
+	st, ok := p.Status(uid)
+	if !ok {
+		return false
+	}
+	return !st.Disabled && !st.Cooling
+}
+
+// pickForUser 按会话亲和挑选账号：优先复用该 user 已绑定的健康账号；
+// 否则回退到普通选号策略（允许跨会话串用同一账号）。
+func (h *Handler) pickForUser(rt *Runtime, user string, tried map[string]bool) *auth.Auth {
+	if u := h.boundAccount(user, rt.Kind); u != "" && !tried[u] && accountHealthy(rt.Pool, u) {
+		return rt.Pool.AuthByUID(u)
+	}
+	return rt.Pool.PickExcluding(tried)
 }
 
 func NewHandler(cfg Config) *Handler {
@@ -258,6 +318,16 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 	return infos
 }
 
+// bodyUser 缺省回退到请求头 X-Session-Id；都没有返回空串（= 不绑定，普通选号）。
+// 这是会话亲和的兜底机制：AGENT 客户端若不传 OpenAI 标准 user 字段，
+// 仍可借 header 标识会话，从而复用同一账号。
+func sessionIDFrom(r *http.Request, bodyUser string) string {
+	if bodyUser != "" {
+		return bodyUser
+	}
+	return strings.TrimSpace(r.Header.Get("X-Session-Id"))
+}
+
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 	if err != nil {
@@ -267,8 +337,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	var peek struct {
 		Model  string `json:"model"`
 		Stream bool   `json:"stream"`
+		User   string `json:"user"`
 	}
 	_ = json.Unmarshal(body, &peek)
+	// 会话标识：body user 优先，兜底 X-Session-Id 头；都无则不绑定。
+	sessionID := sessionIDFrom(r, peek.User)
 	rt, model, err := h.runtimeForModel(peek.Model)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_model", err.Error())
@@ -286,7 +359,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 避免把整个账号池都白试一遍（每次白试都会污染一个账号的 errCount）。
 rotate:
 	for i := 0; i < h.cfg.MaxRotate; i++ {
-		acct := rt.Pool.PickExcluding(tried)
+		// 会话亲和：优先复用该会话已绑定的健康账号（同一会话尽量走同一账号）；
+		// 绑定账号冷却/失败则回退普通选号（允许跨会话串用）。
+		acct := h.pickForUser(rt, sessionID, tried)
 		if acct == nil {
 			break
 		}
@@ -342,6 +417,8 @@ rotate:
 		}
 		defer rc.Close()
 		rt.Pool.NoteSuccess(acct.UID)
+		// 会话亲和：只有账号成功服务才固化绑定，保证绑定始终是健康账号。
+		h.bindAccount(sessionID, rt.Kind, acct.UID)
 		if peek.Stream {
 			// 流式路径：上游可能在流**中途**才发错误（超出嗅探预读窗口的
 			// 场景）。StreamErrors 让实现方把这类错误回调出来，

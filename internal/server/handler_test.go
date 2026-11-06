@@ -821,6 +821,133 @@ func TestAutoUnknownMultiplierLast(t *testing.T) {
 	}
 }
 
+// ---- 会话亲和：同一会话走同一账号，不同会话尽量分散 ----
+//
+// 决策（与用户对齐）：
+//   - 会话身份 = 请求体 user 字段优先，其次 X-Session-Id 请求头，都没有则回退普通选号
+//   - 同一会话的所有请求优先复用已绑定的健康账号
+//   - 允许串用：绑定账号不可用（冷却/禁用）时回退普通选号
+//   - 绑定仅存进程内存，重启后自动重新建立；绑定在成功服务后才固化
+
+// TestSessionAffinitySameUserSticksToAccount：同一 user 连续请求在
+// roundrobin 策略下仍复用同一账号（无亲和时轮换会转走）。
+func TestSessionAffinitySameUserSticksToAccount(t *testing.T) {
+	served := map[string]int{} // authz token -> count
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		served[authz]++
+		return 200, sseOK, true
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "a1", AccessToken: "ta1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "a2", AccessToken: "ta2", ExpiresAt: 9999999999},
+	)
+	p.SetStrategy(pool.StrategyRoundRobin)
+	h := NewHandler(Config{Pool: p, Upstream: up, MaxRotate: 1})
+
+	do := func() {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"workbuddy/glm-5.2","user":"sess-1","messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+		}
+	}
+	do()
+	do()
+	// 两次都命中同一账号：同一 authz token 计数为 2，另一个为 0。
+	if served["Bearer ta1"] != 2 && served["Bearer ta2"] != 2 {
+		t.Fatalf("同一会话应复用同一账号，实际 served=%v", served)
+	}
+}
+
+// TestSessionAffinityDifferentUsersSpread：两个不同 user 各绑定不同账号。
+// roundrobin 下首请求 A→a1，B→a2，体现会话间分散。
+func TestSessionAffinityDifferentUsersSpread(t *testing.T) {
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) { return 200, sseOK, true })
+	p := testPoolWith(
+		&auth.Auth{UID: "a1", AccessToken: "ta1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "a2", AccessToken: "ta2", ExpiresAt: 9999999999},
+	)
+	p.SetStrategy(pool.StrategyRoundRobin)
+	h := NewHandler(Config{Pool: p, Upstream: up, MaxRotate: 1})
+
+	doFor := func(user, token string) {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"workbuddy/glm-5.2","user":"`+user+`","messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+		}
+		// 该请求实际经 roundTripFunc 时捕获不到 user，改为在 fake 里按 token 数推断：
+		// 这里直接验证两次调用后 a1、a2 各被用一次。
+	}
+	// 用 roundtrip 捕获"每次请求用的 token"
+	recorded := []string{}
+	up.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		authz := r.Header.Get("Authorization")
+		recorded = append(recorded, authz)
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseOK)),
+		}, nil
+	})}
+	doFor("sess-A", "ta1")
+	doFor("sess-B", "ta2")
+	if len(recorded) != 2 {
+		t.Fatalf("want 2 calls, got %d", len(recorded))
+	}
+	if recorded[0] == recorded[1] {
+		t.Fatalf("两个会话应分散到不同账号，实际=%v", recorded)
+	}
+}
+
+// TestSessionAffinityHeaderFallback：请求体无 user 时，回退用 X-Session-Id 头
+// 仍能绑定同一账号（兜底机制）。roundrobin 下同一会话应复用同一账号。
+func TestSessionAffinityHeaderFallback(t *testing.T) {
+	served := map[string]int{}
+	hdrName := "X-Session-Id"
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			authz := r.Header.Get("Authorization")
+			served[authz]++
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseOK)),
+			}, nil
+		})},
+		ChatBaseCN:      "https://fake.example",
+		BillingBaseCN:   "https://fake.example",
+		ChatBaseGlobal:  "https://fake.example",
+		BillingBaseGlob: "https://fake.example",
+	}
+	p := testPoolWith(
+		&auth.Auth{UID: "a1", AccessToken: "ta1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "a2", AccessToken: "ta2", ExpiresAt: 9999999999},
+	)
+	p.SetStrategy(pool.StrategyRoundRobin)
+	h := NewHandler(Config{Pool: p, Upstream: up, MaxRotate: 1})
+
+	do := func() {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"workbuddy/glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set(hdrName, "sess-hdr")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+		}
+	}
+	do()
+	do()
+	if served["Bearer ta1"] != 2 && served["Bearer ta2"] != 2 {
+		t.Fatalf("X-Session-Id 兜底应复用同一账号，实际 served=%v", served)
+	}
+}
+
 // ---- 模型 ID 不存在：不得拖累账号池 ----
 //
 // 回归背景（真实事故）：上游按「模型 ID」精确匹配且区分大小写。
