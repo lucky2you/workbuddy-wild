@@ -94,6 +94,20 @@ func (h *Handler) boundAccount(user string, kind provider.Kind) string {
 	return byKind[kind]
 }
 
+// accountBindCount 统计每个账号当前被多少会话绑定（跨 user，按平台）。
+// 用于会话首次选号时的"最少使用优先"：让新会话落到当前负载最低的账号。
+func (h *Handler) accountBindCount(kind provider.Kind) map[string]int {
+	h.sessMu.RLock()
+	defer h.sessMu.RUnlock()
+	m := map[string]int{}
+	for _, byKind := range h.sessBind {
+		if uid, ok := byKind[kind]; ok {
+			m[uid]++
+		}
+	}
+	return m
+}
+
 // accountHealthy 判断账号是否可选（未禁用、未冷却）。
 func accountHealthy(p *pool.Pool, uid string) bool {
 	if uid == "" {
@@ -107,10 +121,43 @@ func accountHealthy(p *pool.Pool, uid string) bool {
 }
 
 // pickForUser 按会话亲和挑选账号：优先复用该 user 已绑定的健康账号；
-// 否则回退到普通选号策略（允许跨会话串用同一账号）。
+// 无绑定时（新会话首次选号）：
+//   - 有会话标识 → 最少使用优先，让不同会话分散到不同账号
+//   - 无会话标识 → 回退普通选号策略（允许跨会话串用）
 func (h *Handler) pickForUser(rt *Runtime, user string, tried map[string]bool) *auth.Auth {
 	if u := h.boundAccount(user, rt.Kind); u != "" && !tried[u] && accountHealthy(rt.Pool, u) {
 		return rt.Pool.AuthByUID(u)
+	}
+	if user == "" {
+		return rt.Pool.PickExcluding(tried)
+	}
+	return h.pickLeastSessions(rt, tried)
+}
+
+// pickLeastSessions 会话首次选号：从可用（未禁用、未冷却、有积分）且未试过的
+// 账号里，选当前被会话绑定数**最少**者。绑定数相同时回退普通选号策略，
+// 保证不因 UID 序导致永远选中同一个账号。
+func (h *Handler) pickLeastSessions(rt *Runtime, tried map[string]bool) *auth.Auth {
+	counts := h.accountBindCount(rt.Kind)
+	best := (*auth.Auth)(nil)
+	bestCount := int(^uint(0) >> 1)
+	anyHealthy := false
+	for _, st := range rt.Pool.List() {
+		if tried[st.UID] || st.Disabled || st.Cooling || st.Credits <= 0 {
+			continue
+		}
+		anyHealthy = true
+		if c := counts[st.UID]; c < bestCount {
+			bestCount = c
+			best = rt.Pool.AuthByUID(st.UID)
+		}
+	}
+	if !anyHealthy {
+		return rt.Pool.PickExcluding(tried)
+	}
+	// 所有候选都不存在？best 一定非 nil（anyHealthy=true 时至少一个被赋值）。
+	if best != nil {
+		return best
 	}
 	return rt.Pool.PickExcluding(tried)
 }

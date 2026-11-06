@@ -948,6 +948,47 @@ func TestSessionAffinityHeaderFallback(t *testing.T) {
 	}
 }
 
+// TestSessionLeastSessionsSpreadsAcrossAccounts：最少使用优先——3 个不同会话
+// 首次选号应分散到 3 个不同账号（各账号当前绑定会话数最少者优先）。
+func TestSessionLeastSessionsSpreadsAcrossAccounts(t *testing.T) {
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) { return 200, sseOK, true })
+	p := testPoolWith(
+		&auth.Auth{UID: "a1", AccessToken: "ta1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "a2", AccessToken: "ta2", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "a3", AccessToken: "ta3", ExpiresAt: 9999999999},
+	)
+	p.SetStrategy(pool.StrategyRoundRobin)
+	h := NewHandler(Config{Pool: p, Upstream: up, MaxRotate: 1})
+
+	// roundtrip 记录每个会话实际用到的账号 token
+	assigned := map[string]string{}
+	up.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		authz := r.Header.Get("Authorization")
+		// 无法从 roundtrip 读到 session；改用 pick 日志不现实。改为在请求路径外记录：
+		// 每个请求用 authz 标识账号即可——但 session 关联要区分。
+		// 这里仅记录用了哪些账号（去重集合），配合 pick 日志确认分散。
+		assigned[authz] = ""
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseOK)),
+		}, nil
+	})}
+
+	for _, u := range []string{"s-1", "s-2", "s-3"} {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"workbuddy/glm-5.2","user":"`+u+`","messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%s code=%d body=%s", u, rec.Code, rec.Body)
+		}
+	}
+	if len(assigned) != 3 {
+		t.Fatalf("3 个会话应分散到 3 个不同账号，实际用了 %d 个: %v", len(assigned), assigned)
+	}
+}
+
 // ---- 模型 ID 不存在：不得拖累账号池 ----
 //
 // 回归背景（真实事故）：上游按「模型 ID」精确匹配且区分大小写。
