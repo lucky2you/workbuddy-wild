@@ -342,6 +342,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(body, &peek)
 	// 会话标识：body user 优先，兜底 X-Session-Id 头；都无则不绑定。
 	sessionID := sessionIDFrom(r, peek.User)
+	// 【诊断】请求进入：记录模型、body 里的 user、header 会话ID、解析出的会话标识
+	//（均为非敏感的会话标识与模型名，绝不包含 token）。
+	if peek.User != "" || r.Header.Get("X-Session-Id") != "" {
+		log.Printf("chat session model=%q body_user=%q header_session=%q resolved=%q", peek.Model, peek.User, r.Header.Get("X-Session-Id"), sessionID)
+	} else {
+		log.Printf("chat session model=%q no-session-id (fallback to account selection)", peek.Model)
+	}
 	rt, model, err := h.runtimeForModel(peek.Model)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_model", err.Error())
@@ -365,6 +372,9 @@ rotate:
 		if acct == nil {
 			break
 		}
+		// 【诊断】选号结果：记录会话标识、平台、账号 UID（仅 UID/nickname，无 token），
+		// 以及该请求是否命中会话绑定（bound）。用于排查"多发会话为何共用一个账号"。
+		log.Printf("chat pick session=%q platform=%s uid=%s bound=%t try=%d", sessionID, rt.Kind, acct.UID, h.boundAccount(sessionID, rt.Kind) == acct.UID, i)
 		tried[acct.UID] = true
 		// 标记"正在调用"：记录本次调用账号与时间戳，供面板高亮显示。
 		rt.Pool.NotifyUsed(acct.UID)
