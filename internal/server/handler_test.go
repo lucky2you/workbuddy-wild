@@ -821,6 +821,194 @@ func TestAutoUnknownMultiplierLast(t *testing.T) {
 	}
 }
 
+// TestAutoNofreeFailoverAcrossPlatforms：trae 最便宜但账号权益耗尽（HTTP 402
+// code=1005），应自动切到下一个候选（workbuddy 的收费模型）而非直接 503。
+// 这是用户报告的核心场景：「trae 都用完了没有自动切换到 workbuddy」。
+func TestAutoNofreeFailoverAcrossPlatforms(t *testing.T) {
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = nil
+	dynamicModelsCache.fetched = time.Time{}
+	dynamicModelsCache.lastFail = time.Time{}
+	dynamicModelsCache.Unlock()
+
+	wbBody := `{"code":0,"data":{"models":[
+		{"id":"glm-5.2","maxInputTokens":131072,"credits":"x0.79 credits"}
+	],"agents":[{"name":"cli","models":["glm-5.2"]}]}}`
+	var wbModel string
+	wbCalls := 0
+	wbUp := autoModelsTestUpCounted(t, wbBody, &wbModel, &wbCalls)
+
+	trCalls := 0
+	var trModel string
+	trHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, traework.EpModels) {
+			_, _ = w.Write([]byte(`{"config_info_list":[
+			{"config_name":"Seed-2.1-Turbo","display_config":{"display_name":"Seed"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.2}}}"}
+		]}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, traework.EpChat) {
+			trCalls++
+			b, _ := io.ReadAll(r.Body)
+			var obj map[string]any
+			_ = json.Unmarshal(b, &obj)
+			trModel, _ = obj["model"].(string)
+			// 权益耗尽：traework 用 code=1005 的 402（见 client.go Classify）。
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = w.Write([]byte(`{"code":1005,"message":"plan exhausted","data":null}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer trHost.Close()
+	trup := traework.New()
+	trup.HTTP = trHost.Client()
+	trup.AgentHost = trHost.URL
+
+	h := dualRuntimeHandler(t, wbUp, trup)
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("期望跨平台故障转移成功，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if trModel != "Seed-2.1-Turbo" || trCalls != 1 {
+		t.Fatalf("应先尝试 trae 最便宜模型 1 次，实际 model=%q calls=%d", trModel, trCalls)
+	}
+	if wbModel != "glm-5.2" || wbCalls != 1 {
+		t.Fatalf("应故障转移到 workbuddy glm-5.2 1 次，实际 model=%q calls=%d", wbModel, wbCalls)
+	}
+}
+
+// TestAutoNofreeFailoverOnBadModel：auto 模型由服务端挑选，若某个候选平台的
+// 动态模型清单已过期（上游返回"模型不存在"= ErrBadModel），不应终止整个请求，
+// 而应继续尝试下一个候选平台（这与显式指定模型名时的 400 行为不同）。
+func TestAutoNofreeFailoverOnBadModel(t *testing.T) {
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = nil
+	dynamicModelsCache.fetched = time.Time{}
+	dynamicModelsCache.lastFail = time.Time{}
+	dynamicModelsCache.Unlock()
+
+	wbBody := `{"code":0,"data":{"models":[
+		{"id":"glm-5.2","credits":"x0.79 credits"}
+	],"agents":[{"name":"cli","models":["glm-5.2"]}]}}`
+	var wbModel string
+	wbCalls := 0
+	wbUp := autoModelsTestUpCounted(t, wbBody, &wbModel, &wbCalls)
+
+	trHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, traework.EpModels) {
+			_, _ = w.Write([]byte(`{"config_info_list":[
+			{"config_name":"Stale-Model","display_config":{"display_name":"Stale"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.2}}}"}
+		]}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, traework.EpChat) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`solo error code=100, the param is invalid`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer trHost.Close()
+	trup := traework.New()
+	trup.HTTP = trHost.Client()
+	trup.AgentHost = trHost.URL
+
+	h := dualRuntimeHandler(t, wbUp, trup)
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("期望过期模型后故障转移成功，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if wbModel != "glm-5.2" || wbCalls != 1 {
+		t.Fatalf("应由 workbuddy glm-5.2 服务，实际 model=%q calls=%d", wbModel, wbCalls)
+	}
+}
+
+// TestAutoNofreeSkipsPreCooledPlatform：请求发起前 trae 账号就已被冷却
+// （"已经用完了"），选路仍会选中 trae（费率最低），但轮询发现无健康账号后
+// 直接跳到 workbuddy，不返回 503。
+func TestAutoNofreeSkipsPreCooledPlatform(t *testing.T) {
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = nil
+	dynamicModelsCache.fetched = time.Time{}
+	dynamicModelsCache.lastFail = time.Time{}
+	dynamicModelsCache.Unlock()
+
+	wbBody := `{"code":0,"data":{"models":[
+		{"id":"glm-5.2","credits":"x0.79 credits"}
+	],"agents":[{"name":"cli","models":["glm-5.2"]}]}}`
+	var wbModel string
+	wbCalls := 0
+	wbUp := autoModelsTestUpCounted(t, wbBody, &wbModel, &wbCalls)
+
+	trHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, traework.EpModels) {
+			_, _ = w.Write([]byte(`{"config_info_list":[
+			{"config_name":"Seed-2.1-Turbo","display_config":{"display_name":"Seed"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.2}}}"}
+		]}`))
+			return
+		}
+		t.Errorf("trae 账号已冷却，不应收到 chat 请求")
+		http.NotFound(w, r)
+	}))
+	defer trHost.Close()
+	trup := traework.New()
+	trup.HTTP = trHost.Client()
+	trup.AgentHost = trHost.URL
+
+	h := dualRuntimeHandler(t, wbUp, trup)
+	// 请求前先把 trae 账号冷却掉（模拟"已经用完"）。
+	h.cfg.Runtimes[provider.TraeWork].Pool.Cooldown("tu1", pool.CoolHard, time.Hour, "pre-cooled")
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("期望跳过已冷却的 trae 转到 workbuddy，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if wbModel != "glm-5.2" || wbCalls != 1 {
+		t.Fatalf("应由 workbuddy glm-5.2 服务，实际 model=%q calls=%d", wbModel, wbCalls)
+	}
+}
+
+// autoModelsTestUpCounted 与 autoModelsTestUp 相同，但额外统计 chat 调用次数。
+func autoModelsTestUpCounted(t *testing.T, modelsBody string, gotModel *string, calls *int) *upstream.Client {
+	t.Helper()
+	return &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/console/enterprises/personal/models") {
+				return &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(modelsBody)),
+				}, nil
+			}
+			b, _ := io.ReadAll(r.Body)
+			var obj map[string]any
+			_ = json.Unmarshal(b, &obj)
+			*gotModel, _ = obj["model"].(string)
+			(*calls)++
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseOK)),
+			}, nil
+		})},
+		ChatBaseCN:      "https://fake.example",
+		BillingBaseCN:   "https://fake.example",
+		ChatBaseGlobal:  "https://fake.example",
+		BillingBaseGlob: "https://fake.example",
+	}
+}
+
 // ---- 会话亲和：同一会话走同一账号，不同会话尽量分散 ----
 //
 // 决策（与用户对齐）：

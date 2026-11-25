@@ -396,119 +396,156 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	} else {
 		log.Printf("chat session model=%q no-session-id (fallback to account selection)", peek.Model)
 	}
-	rt, model, err := h.runtimeForModel(peek.Model)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_model", err.Error())
-		return
+	// 构造尝试序列：
+	//   - 普通模型（含平台前缀）：单一 (平台, 模型) 尝试；
+	//   - auto-free / auto-nofree：按费率排序的全部候选，逐个平台尝试，
+	//     某平台账号全部不可用时自动切到下一个平台的候选（跨平台故障转移）。
+	isSynthetic := peek.Model == "auto-free" || peek.Model == "auto-nofree"
+	type chatAttempt struct {
+		rt    *Runtime
+		model string
 	}
-	body, err = rewriteModel(body, model)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
-		return
-	}
-
-	tried := map[string]bool{}
-	var lastErr error
-	// rotate 标签用于"模型名错误"这种**换账号也没用**的场景提前退出，
-	// 避免把整个账号池都白试一遍（每次白试都会污染一个账号的 errCount）。
-rotate:
-	for i := 0; i < h.cfg.MaxRotate; i++ {
-		// 会话亲和：优先复用该会话已绑定的健康账号（同一会话尽量走同一账号）；
-		// 绑定账号冷却/失败则回退普通选号（允许跨会话串用）。
-		acct := h.pickForUser(rt, sessionID, tried)
-		if acct == nil {
-			break
+	var attempts []chatAttempt
+	if isSynthetic {
+		cands := h.resolveAutoCandidates(peek.Model)
+		if len(cands) == 0 {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_model",
+				fmt.Sprintf("auto model %q: no candidate model available", peek.Model))
+			return
 		}
-		// 【诊断】选号结果：记录会话标识、平台、账号 UID（仅 UID/nickname，无 token），
-		// 以及该请求是否命中会话绑定（bound）。用于排查"多发会话为何共用一个账号"。
-		log.Printf("chat pick session=%q platform=%s uid=%s bound=%t try=%d", sessionID, rt.Kind, acct.UID, h.boundAccount(sessionID, rt.Kind) == acct.UID, i)
-		tried[acct.UID] = true
-		// 标记"正在调用"：记录本次调用账号与时间戳，供面板高亮显示。
-		rt.Pool.NotifyUsed(acct.UID)
-		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			log.Printf("refresh start platform=%s uid=%s reason=request", rt.Kind, acct.UID)
-			if err := rt.Upstream.RefreshToken(acct); err != nil {
-				log.Printf("refresh failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, err)
-				lastErr = err
-				var ue *provider.Error
-				if errors.As(err, &ue) && ue.Kind == provider.ErrSessionDead {
-					rt.Pool.Disable(acct.UID, "refresh session dead")
-				} else {
-					rt.Pool.Cooldown(acct.UID, pool.CoolErr, h.cfg.ErrCooldown, "refresh: "+err.Error())
+		for _, c := range cands {
+			attempts = append(attempts, chatAttempt{rt: c.rt, model: c.name})
+		}
+	} else {
+		rt, model, err := h.runtimeForModel(peek.Model)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_model", err.Error())
+			return
+		}
+		attempts = append(attempts, chatAttempt{rt: rt, model: model})
+	}
+	origBody := body
+
+	var lastErr error
+attemptsLoop:
+	for ai, att := range attempts {
+		rt := att.rt
+		// 每个候选平台都要把 model 改成该平台的具体模型名（从原始 body 重写）。
+		body, err = rewriteModel(origBody, att.model)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		if len(attempts) > 1 {
+			log.Printf("chat attempt %d/%d model=%q platform=%s upstream_model=%q",
+				ai+1, len(attempts), peek.Model, rt.Kind, att.model)
+		}
+		tried := map[string]bool{} // 请求级轮换：每个平台独立记账
+		for i := 0; i < h.cfg.MaxRotate; i++ {
+			// 会话亲和：优先复用该会话已绑定的健康账号（同一会话尽量走同一账号）；
+			// 绑定账号冷却/失败则回退普通选号（允许跨会话串用）。
+			acct := h.pickForUser(rt, sessionID, tried)
+			if acct == nil {
+				break // 该平台无健康账号 → 交给外层切下一个候选平台
+			}
+			// 【诊断】选号结果：记录会话标识、平台、账号 UID（仅 UID/nickname，无 token），
+			// 以及该请求是否命中会话绑定（bound）。用于排查"多发会话为何共用一个账号"。
+			log.Printf("chat pick session=%q platform=%s uid=%s bound=%t try=%d", sessionID, rt.Kind, acct.UID, h.boundAccount(sessionID, rt.Kind) == acct.UID, i)
+			tried[acct.UID] = true
+			// 标记"正在调用"：记录本次调用账号与时间戳，供面板高亮显示。
+			rt.Pool.NotifyUsed(acct.UID)
+			if acct.NeedsRefresh(h.cfg.RefreshSkew) {
+				log.Printf("refresh start platform=%s uid=%s reason=request", rt.Kind, acct.UID)
+				if err := rt.Upstream.RefreshToken(acct); err != nil {
+					log.Printf("refresh failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, err)
+					lastErr = err
+					var ue *provider.Error
+					if errors.As(err, &ue) && ue.Kind == provider.ErrSessionDead {
+						rt.Pool.Disable(acct.UID, "refresh session dead")
+					} else {
+						rt.Pool.Cooldown(acct.UID, pool.CoolErr, h.cfg.ErrCooldown, "refresh: "+err.Error())
+					}
+					continue
 				}
+				if err := acct.SaveAtomic(); err != nil {
+					log.Printf("refresh save failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, err)
+				}
+				log.Printf("refresh success platform=%s uid=%s expires_at=%d", rt.Kind, acct.UID, acct.ExpiresAt)
+			}
+			rc, status, respBody, terr := rt.Upstream.ChatStream(acct, body)
+			if terr != nil {
+				lastErr = terr
+				rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 				continue
 			}
-			if err := acct.SaveAtomic(); err != nil {
-				log.Printf("refresh save failed platform=%s uid=%s err=%v", rt.Kind, acct.UID, err)
-			}
-			log.Printf("refresh success platform=%s uid=%s expires_at=%d", rt.Kind, acct.UID, acct.ExpiresAt)
-		}
-		rc, status, respBody, terr := rt.Upstream.ChatStream(acct, body)
-		if terr != nil {
-			lastErr = terr
-			rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
-			continue
-		}
-		if status >= 400 {
-			kind := rt.Upstream.Classify(status, string(respBody))
-			switch kind {
-			case provider.ErrHardCredit:
-				rt.Pool.Cooldown(acct.UID, pool.CoolHard, h.cfg.HardCooldown, "余额/权益不足")
-			case provider.ErrSoftRate:
-				rt.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "429 rate limit")
-			case provider.ErrSessionDead:
-				rt.Pool.Disable(acct.UID, "session dead")
-			case provider.ErrNotFound:
-				rt.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "upstream 404")
-			case provider.ErrBadModel:
-				// 模型 ID 不存在 —— 这是**请求方参数错误**，换任何账号结果都一样。
-				// 因此：不计 errCount、不冷却账号，并立刻终止轮换。
-				// （否则一次写错模型名就会把整个账号池连续冷却 10 分钟。）
-				lastErr = &provider.Error{Kind: kind, Status: status, Msg: string(respBody)}
-				break rotate
-			default:
-				rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
-			}
-			lastErr = &provider.Error{Kind: kind, Status: status, Msg: string(respBody)}
-			continue
-		}
-		defer rc.Close()
-		rt.Pool.NoteSuccess(acct.UID)
-		// 会话亲和：只有账号成功服务才固化绑定，保证绑定始终是健康账号。
-		h.bindAccount(sessionID, rt.Kind, acct.UID)
-		if peek.Stream {
-			// 流式路径：上游可能在流**中途**才发错误（超出嗅探预读窗口的
-			// 场景）。StreamErrors 让实现方把这类错误回调出来，
-			// 以便按类别冷却账号 —— 否则错误只以 SSE 事件形式下发给
-			// 客户端，账号状态却仍被记为"成功"。
-			if se, ok := rt.Upstream.(provider.StreamErrorReporter); ok {
-				_ = se.StreamWithError(w, rc, func(kind provider.ErrKind, msg string) {
-					switch kind {
-					case provider.ErrHardCredit:
-						rt.Pool.Cooldown(acct.UID, pool.CoolHard, h.cfg.HardCooldown, "流内错误: "+msg)
-					case provider.ErrSoftRate, provider.ErrNotFound:
-						rt.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "流内错误: "+msg)
-					case provider.ErrSessionDead:
-						rt.Pool.Disable(acct.UID, "流内 session dead")
-					case provider.ErrBadModel:
-						// 请求方错误：与账号无关，不冷却、不记错
-						log.Printf("stream in-band bad-model uid=%s: %s", acct.UID, msg)
-					default:
-						rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
+			if status >= 400 {
+				kind := rt.Upstream.Classify(status, string(respBody))
+				switch kind {
+				case provider.ErrHardCredit:
+					rt.Pool.Cooldown(acct.UID, pool.CoolHard, h.cfg.HardCooldown, "余额/权益不足")
+				case provider.ErrSoftRate:
+					rt.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "429 rate limit")
+				case provider.ErrSessionDead:
+					rt.Pool.Disable(acct.UID, "session dead")
+				case provider.ErrNotFound:
+					rt.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "upstream 404")
+				case provider.ErrBadModel:
+					// 模型 ID 不存在 —— 这是**请求方参数错误**，换任何账号结果都一样。
+					// 因此：不计 errCount、不冷却账号。
+					// ★ 但如果是 auto-* 合成模型（模型由服务端从动态清单挑选），
+					// 过期/失效的候选不应终止整个请求，继续尝试下一个候选平台；
+					// 仅当客户端显式指定了模型名时才立即 400 退出。
+					lastErr = &provider.Error{Kind: kind, Status: status, Msg: string(respBody)}
+					if isSynthetic {
+						log.Printf("chat bad-model on synthetic candidate platform=%s model=%q, failover to next candidate",
+							rt.Kind, att.model)
+						break // 退出本平台账号轮换，进入下一个候选平台
 					}
-				})
+					break attemptsLoop
+				default:
+					rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
+				}
+				lastErr = &provider.Error{Kind: kind, Status: status, Msg: string(respBody)}
+				continue
+			}
+			defer rc.Close()
+			rt.Pool.NoteSuccess(acct.UID)
+			// 会话亲和：只有账号成功服务才固化绑定，保证绑定始终是健康账号。
+			h.bindAccount(sessionID, rt.Kind, acct.UID)
+			if peek.Stream {
+				// 流式路径：上游可能在流**中途**才发错误（超出嗅探预读窗口的
+				// 场景）。StreamErrors 让实现方把这类错误回调出来，
+				// 以便按类别冷却账号 —— 否则错误只以 SSE 事件形式下发给
+				// 客户端，账号状态却仍被记为"成功"。
+				if se, ok := rt.Upstream.(provider.StreamErrorReporter); ok {
+					_ = se.StreamWithError(w, rc, func(kind provider.ErrKind, msg string) {
+						switch kind {
+						case provider.ErrHardCredit:
+							rt.Pool.Cooldown(acct.UID, pool.CoolHard, h.cfg.HardCooldown, "流内错误: "+msg)
+						case provider.ErrSoftRate, provider.ErrNotFound:
+							rt.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "流内错误: "+msg)
+						case provider.ErrSessionDead:
+							rt.Pool.Disable(acct.UID, "流内 session dead")
+						case provider.ErrBadModel:
+							// 请求方错误：与账号无关，不冷却、不记错
+							log.Printf("stream in-band bad-model uid=%s: %s", acct.UID, msg)
+						default:
+							rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
+						}
+					})
+					return
+				}
+				_ = rt.Upstream.Stream(w, rc)
 				return
 			}
-			_ = rt.Upstream.Stream(w, rc)
+			resp, err := rt.Upstream.Aggregate(rc)
+			if err != nil {
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
-		resp, err := rt.Upstream.Aggregate(rc)
-		if err != nil {
-			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
-		return
 	}
 	msg := "all accounts unavailable (cooling/disabled)"
 	if lastErr != nil {
@@ -573,17 +610,33 @@ func stripModelAnnotation(model string) string {
 	return strings.TrimSpace(s[:cut])
 }
 
-// resolveAutoModel 处理合成模型 auto-free / auto-nofree：跨所有已接入平台
-// 选出费率最低的具体模型，返回解析好的 Runtime 与模型名（走现有链路）。
+// autoCandidate 是合成模型解析出的一个候选（平台 + 具体模型），按费率排序。
+type autoCandidate struct {
+	rt   *Runtime
+	name string
+	mult *float64
+}
+
+// multRank 排序键：明确费率（rank 0）优先于未知倍率 nil（rank 1）。
+func multRank(m *float64) int {
+	if m == nil {
+		return 1
+	}
+	return 0
+}
+
+// resolveAutoCandidates 处理合成模型 auto-free / auto-nofree：跨所有已接入平台
+// 选出按费率从低到高排序的候选模型列表，供 chat 链路逐个尝试——
+// 某平台的账号全部不可用（冷却/禁用/余额耗尽）时自动切到下一个平台的候选。
 //
 // 选路规则（与用户对齐）：
-//   - auto-free   = 全平台选【费率最低】的模型，收费/免费（0 倍率）都算
+//   - auto-free   = 全平台【费率最低优先】，收费/免费（0 倍率）都算
 //   - auto-nofree = 全平台【忽略免费模型】，只在收费（>0 倍率）里选费率最低
 //   - 未知倍率（nil）排最后：仅当没有明确费率模型可选时才被选中
 //   - 同费率 = 先到先得（不保证）
 //
-// 返回 nil 表示该模型名不是合成模型，交由 caller 走普通 workbuddy/<m> 路径。
-func (h *Handler) resolveAutoModel(model string) (*Runtime, string, error) {
+// 返回空列表表示不是合成模型或没有任何候选。
+func (h *Handler) resolveAutoCandidates(model string) []autoCandidate {
 	var includeFree bool
 	switch model {
 	case "auto-free":
@@ -591,15 +644,9 @@ func (h *Handler) resolveAutoModel(model string) (*Runtime, string, error) {
 	case "auto-nofree":
 		includeFree = false
 	default:
-		return nil, "", nil
+		return nil
 	}
-	type cand struct {
-		rt   *Runtime
-		name string
-		mult *float64
-	}
-	var best *cand
-	// 先收起所有平台（含"无任何接入账号"平台隐式跳过），遍历它们的模型清单。
+	var cands []autoCandidate
 	for _, k := range h.runtimeKinds() {
 		rt := h.cfg.Runtimes[k]
 		if rt == nil || rt.Pool == nil || rt.Upstream == nil {
@@ -610,35 +657,34 @@ func (h *Handler) resolveAutoModel(model string) (*Runtime, string, error) {
 			infos = rt.StaticModels
 		}
 		for _, mi := range infos {
-			c := &cand{rt: rt, name: mi.ID, mult: mi.CreditMultiplier}
-			if !includeFree && c.mult != nil && *c.mult == 0 {
+			if !includeFree && mi.CreditMultiplier != nil && *mi.CreditMultiplier == 0 {
 				continue // auto-nofree 跳过免费
 			}
-			if best == nil {
-				best = c
-				continue
-			}
-			// 排序键：明确费率（nil=未知排最后）
-			rank := func(m *float64) int {
-				if m == nil {
-					return 1
-				}
-				return 0
-			}
-			cr, br := rank(c.mult), rank(best.mult)
-			if cr < br || (cr == br && c.mult != nil && multLess(c.mult, best.mult)) {
-				best = c
-			}
+			cands = append(cands, autoCandidate{rt: rt, name: mi.ID, mult: mi.CreditMultiplier})
 		}
 	}
-	if best == nil {
-		return nil, "", fmt.Errorf("auto model %q: no candidate model available", model)
-	}
-	return best.rt, best.name, nil
+	sort.SliceStable(cands, func(i, j int) bool {
+		ci, cj := cands[i], cands[j]
+		ri, rj := multRank(ci.mult), multRank(cj.mult)
+		if ri != rj {
+			return ri < rj
+		}
+		if ci.mult != nil && cj.mult != nil && *ci.mult != *cj.mult {
+			return *ci.mult < *cj.mult
+		}
+		return false // 同费率保持先到先得
+	})
+	return cands
 }
 
-// multLess 比较两个明确倍率（非 nil 才可调用），值小者优先。
-func multLess(a, b *float64) bool { return *a < *b }
+// resolveAutoModel 返回费率最低的单个候选（兼容旧调用方/测试语义）。
+func (h *Handler) resolveAutoModel(model string) (*Runtime, string, error) {
+	cands := h.resolveAutoCandidates(model)
+	if len(cands) == 0 {
+		return nil, "", fmt.Errorf("auto model %q: no candidate model available", model)
+	}
+	return cands[0].rt, cands[0].name, nil
+}
 
 func (h *Handler) runtimeForModel(model string) (*Runtime, string, error) {
 	raw := strings.TrimSpace(model)
