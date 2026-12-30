@@ -2,10 +2,12 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1111,27 +1113,114 @@ func traeOnlyHandler(t *testing.T, tr *traework.Client) (*Handler, *pool.Pool) {
 	}), p
 }
 
-// TestAccessRejectedCoolsModelOnlyNotAccount：TraeWork 对「账号 + 模型」的访问拒绝
-// （HTTP 403 code=4011 access_rejected [U002]，实测 2026-12-30）只应冷却该模型，
-// 绝不能把账号整体冷却 60s —— 否则一次拒绝就让该平台后续所有候选都无号可用
-// （真实日志表现：`chat attempt 10/51` 之后一个请求都发不出去，面板上看起来就是
-// 「什么都没干就进入冷却」）。
-func TestAccessRejectedCoolsModelOnlyNotAccount(t *testing.T) {
-	const models = `{"config_info_list":[
+// traeAcctCalls 记录「账号 × 模型」的上游调用次数（并发安全，按测试需要读）。
+type traeAcctCalls struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (c *traeAcctCalls) add(acct, model string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m == nil {
+		c.m = map[string]int{}
+	}
+	c.m[acct+" "+model]++
+}
+
+// get 返回某账号某模型的调用次数；model 为空表示该账号所有模型之和。
+func (c *traeAcctCalls) get(acct, model string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if model != "" {
+		return c.m[acct+" "+model]
+	}
+	n := 0
+	for k, v := range c.m {
+		if strings.HasPrefix(k, acct+" ") {
+			n += v
+		}
+	}
+	return n
+}
+
+// traeMultiAccountHost 构造多账号的假 TraeWork 上游：onChat 拿到 (账号, 模型)。
+// 账号取自请求头 Authorization（`Cloud-IDE-JWT <access_token>`），约定令牌为
+// "tat-<uid>"，便于在断言里区分是哪个账号真的被调用了。
+func traeMultiAccountHost(t *testing.T, modelsJSON string, calls *traeAcctCalls,
+	onChat func(acct, model string, w http.ResponseWriter)) *traework.Client {
+	t.Helper()
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, traework.EpModels):
+			_, _ = w.Write([]byte(modelsJSON))
+		case strings.HasSuffix(r.URL.Path, traework.EpChat) || strings.HasSuffix(r.URL.Path, traework.EpAgentV3Task):
+			acct := strings.TrimPrefix(r.Header.Get("Authorization"), "Cloud-IDE-JWT ")
+			m := traeTestChatRequestModel(r)
+			calls.add(strings.TrimPrefix(acct, "tat-"), m)
+			onChat(strings.TrimPrefix(acct, "tat-"), m, w)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(host.Close)
+	tr := traework.New()
+	tr.HTTP = host.Client()
+	tr.AgentHost = host.URL
+	return tr
+}
+
+// traeMultiAccountHandler 构造含 n 个 traework 账号的 Handler（uid=tu1..tun，
+// access_token=tat-tuN），MaxRotate = n。
+func traeMultiAccountHandler(t *testing.T, tr *traework.Client, n int) (*Handler, *pool.Pool) {
+	t.Helper()
+	auths := make([]*auth.Auth, 0, n)
+	for i := 1; i <= n; i++ {
+		uid := fmt.Sprintf("tu%d", i)
+		auths = append(auths, &auth.Auth{UID: uid, AccessToken: "tat-" + uid, ExpiresAt: 9999999999})
+	}
+	p := testPoolWith(auths...)
+	return NewHandler(Config{
+		Runtimes: map[provider.Kind]*Runtime{provider.TraeWork: {
+			Kind: provider.TraeWork, Pool: p, Upstream: tr, StaticModels: TraeWorkStaticModels(),
+		}},
+		MaxRotate: n,
+	}), p
+}
+
+// testTraeTwoModels 是这两条限流用例共用的上游模型清单（model-a 费率更低，
+// 因此会排在 auto-nofree 候选项前面，先被打）。
+const testTraeTwoModels = `{"config_info_list":[
 		{"config_name":"model-a","display_config":{"display_name":"A"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.1}}}"},
 		{"config_name":"model-b","display_config":{"display_name":"B"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.2}}}"}
 	]}`
-	tr, calls := traeModelCallsHost(t, models, func(m string, w http.ResponseWriter, _ map[string]int) {
-		if m == "model-a" {
+
+const testTraeOKBody = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"index\":0}],\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n"
+
+// TestRateLimitCoolsWholeAccount：TraeWork 的 4011 限流（HTTP 403
+// `{"code":4011,"message":"access_rejected [U002]"}` 与流内 `code=4011` 是同一个）
+// 作用于**整个账号**，不是单个模型。实测依据（2026-12-30）：
+//   - 被拒账号换 glm-5.2 / kimi-k3 都照样 4011，同时刻另一个账号两个模型都 200；
+//   - 静默 2 分钟后仍不解封。
+//
+// 因此正确行为是：一次 4011 就把该账号整体冷却并立刻转投健康账号；绝不能拿
+// 同一个被限流账号把 21 个候选模型挨个试一遍（实测 4 个账号 5 分钟内被打了
+// 340+ 次 403，越试越死，客户端表现就是「TraeWork 一直不可用」）。
+func TestRateLimitCoolsWholeAccount(t *testing.T) {
+	calls := &traeAcctCalls{}
+	tr := traeMultiAccountHost(t, testTraeTwoModels, calls, func(acct, m string, w http.ResponseWriter) {
+		if acct == "tu1" { // 被上游限流的账号：任何模型都拒
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"code":4011,"message":"access_rejected [U002]"}`))
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"index\":0}],\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n"))
+		_, _ = w.Write([]byte(testTraeOKBody))
 	})
-	h, p := traeOnlyHandler(t, tr)
+	h, p := traeMultiAccountHandler(t, tr, 2)
+	p.SetCredits("tu1", 1000) // 优先积分策略下 tu1 先被选中（模拟"积分最多的账号先被打")
+	p.SetCredits("tu2", 500)
 
 	send := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/v1/chat/completions",
@@ -1142,72 +1231,138 @@ func TestAccessRejectedCoolsModelOnlyNotAccount(t *testing.T) {
 	}
 
 	if rec := send(); rec.Code != http.StatusOK {
-		t.Fatalf("第一次请求应切到同账号的 model-b 成功，实际 code=%d body=%s", rec.Code, rec.Body)
+		t.Fatalf("tu1 限流后应转投 tu2 成功，实际 code=%d body=%s", rec.Code, rec.Body)
 	}
-	if calls["model-a"] != 1 || calls["model-b"] != 1 {
-		t.Fatalf("应先试 model-a（4011）再试 model-b，实际 calls=%v", calls)
+	if got := calls.get("tu1", ""); got != 1 {
+		t.Fatalf("限流账号只应被打 1 次（不能换模型重试），实际 %d 次", got)
 	}
-	if st, _ := p.Status("tu1"); st.Cooling {
-		t.Fatalf("4011 只应冷却模型，账号不应整体冷却，实际 status=%+v", st)
+	if got := calls.get("tu2", "model-a"); got != 1 {
+		t.Fatalf("健康账号应接到 model-a，实际 %d 次", got)
 	}
-	if !p.ModelCooling("tu1", "model-a") {
-		t.Fatal("model-a 应在 tu1 上处于模型级冷却")
+	if st, _ := p.Status("tu1"); !st.Cooling || !strings.Contains(st.Reason, "4011") {
+		t.Fatalf("tu1 应整体冷却（原因含 4011），实际 %+v", st)
 	}
-	if p.ModelCooling("tu1", "model-b") {
-		t.Fatal("model-b 不应被冷却")
+	if st, _ := p.Status("tu2"); st.Cooling {
+		t.Fatalf("tu2 不应被冷却，实际 %+v", st)
+	}
+	// 冷却粒度是账号：不再残留"模型级冷却"，否则下一轮还会去撞同一个账号。
+	if p.ModelCooling("tu1", "model-a") || p.ModelCooling("tu1", "model-b") {
+		t.Fatal("4011 不应留下模型级冷却（应为账号级）")
 	}
 
+	// 第二发请求：冷却中的 tu1 直接不参与选号，一次多余的上游调用都不该有。
 	if rec := send(); rec.Code != http.StatusOK {
-		t.Fatalf("第二次请求应直接走 model-b，实际 code=%d body=%s", rec.Code, rec.Body)
+		t.Fatalf("第二次请求应直接走 tu2，实际 code=%d body=%s", rec.Code, rec.Body)
 	}
-	if calls["model-a"] != 1 {
-		t.Fatalf("第二次请求不应再试冷却中的 model-a，实际 calls=%v", calls)
+	if got := calls.get("tu1", ""); got != 1 {
+		t.Fatalf("冷却中的 tu1 不应再被调用，实际 %d 次", got)
 	}
 }
 
-// TestMidStreamAccessRejectedKeepsAccount：4011 也可能在**流中途**才出现（超出
-// ChatStream 嗅探窗口后由 Aggregate / StreamWithError 看到），此时错误文案是
-// SOLOStreamError.Error() 的 `code=4011` 形态，而不是 JSON `"code":4011`。
-// 这条路径同样必须只冷却模型、不冷却账号（线上实测就是这样丢的两个账号 60s）。
-func TestMidStreamAccessRejectedKeepsAccount(t *testing.T) {
-	const models = `{"config_info_list":[
-		{"config_name":"model-a","display_config":{"display_name":"A"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.1}}}"},
-		{"config_name":"model-b","display_config":{"display_name":"B"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.2}}}"}
-	]}`
-	// 超过 64KB 嗅探窗口后才发 event:error，强制走 Aggregate 的流内错误路径。
+// TestMidStreamRateLimitCoolsAccount：4011 也可能在**流中途**才出现（超出
+// ChatStream 嗅探预读窗口，由 Aggregate / StreamWithError 回调出来），此时错误
+// 文案是 SOLOStreamError.Error() 的 `code=4011` 形态，而不是 JSON `"code":4011`。
+// 这条路径之前一行日志都没有，账号却"凭空"进了冷却；现在它同样按账号级冷却处理，
+// 并记录 chat aggregate in-band error 日志。
+func TestMidStreamRateLimitCoolsAccount(t *testing.T) {
+	// 超过嗅探窗口后才发 event:error，强制走 Aggregate 的流内错误路径。
 	pad := strings.Repeat("x", 4096)
 	lateErr := ""
 	for i := 0; i < 20; i++ {
 		lateErr += "event:output\ndata:{\"content\":\"" + pad + "\",\"response\":\"" + pad + "\"}\n\n"
 	}
-	lateErr += "event:error\ndata:{\"code\":4011,\"message\":\"We're sorry, your requests have exceeded the rate limit\"}\n\n"
+	lateErr += "event:error\ndata:{\"code\":4011,\"message\":\"We're sorry, your requests have exceeded the rate limit.\"}\n\n"
 
-	tr, calls := traeModelCallsHost(t, models, func(m string, w http.ResponseWriter, _ map[string]int) {
+	calls := &traeAcctCalls{}
+	tr := traeMultiAccountHost(t, testTraeTwoModels, calls, func(acct, m string, w http.ResponseWriter) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
-		if m == "model-a" {
+		if acct == "tu1" {
 			_, _ = w.Write([]byte(lateErr))
 			return
 		}
 		_, _ = w.Write([]byte("event:output\ndata:{\"content\":\"hi\",\"response\":\"hi\"}\n\nevent:turn_completion\ndata:{\"task_completion\":true}\n\n"))
 	})
-	h, p := traeOnlyHandler(t, tr)
+	h, p := traeMultiAccountHandler(t, tr, 2)
+	p.SetCredits("tu1", 1000)
+	p.SetCredits("tu2", 500)
 
 	req := httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("流内 4011 后应切到 model-b 成功，实际 code=%d body=%s", rec.Code, rec.Body)
+		t.Fatalf("流内 4011 后应换账号成功，实际 code=%d body=%s", rec.Code, rec.Body)
 	}
-	if calls["model-a"] != 1 || calls["model-b"] != 1 {
-		t.Fatalf("应先试 model-a（流内 4011）再试 model-b，实际 calls=%v", calls)
+	if st, _ := p.Status("tu1"); !st.Cooling {
+		t.Fatalf("流内 4011 应冷却整个账号 tu1，实际 %+v", st)
 	}
+	if got := calls.get("tu1", ""); got != 1 {
+		t.Fatalf("限流账号只应被打 1 次，实际 %d 次", got)
+	}
+	if got := calls.get("tu2", "model-a"); got != 1 {
+		t.Fatalf("应由 tu2 接手 model-a，实际 %d 次", got)
+	}
+}
+
+// TestRateLimitedAccountDeprioritized：被上游限流的账号冷却到期后不能立刻又被选中。
+// 否则每轮退避到期都先撞一次 4011（实测被限流账号恰好也是积分最多、优先策略最先
+// 选中的那些），冷却被一次次拉长，客户端看到的就是「一直在被限流」。
+// 期望：只要有没被限流过的账号，请求就只打它；被限流账号仅在别无选择时才试探。
+func TestRateLimitedAccountDeprioritized(t *testing.T) {
+	calls := &traeAcctCalls{}
+	tr := traeMultiAccountHost(t, testTraeTwoModels, calls, func(acct, m string, w http.ResponseWriter) {
+		if acct == "tu1" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":4011,"message":"access_rejected [U002]"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(testTraeOKBody))
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "tu1", AccessToken: "tat-tu1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "tu2", AccessToken: "tat-tu2", ExpiresAt: 9999999999},
+	)
+	h := NewHandler(Config{
+		Runtimes: map[provider.Kind]*Runtime{provider.TraeWork: {
+			Kind: provider.TraeWork, Pool: p, Upstream: tr, StaticModels: TraeWorkStaticModels(),
+		}},
+		MaxRotate:    2,
+		SoftCooldown: 20 * time.Millisecond, // 让 tu1 的冷却很快到期，模拟"退避到期"
+	})
+	p.SetCredits("tu1", 1000) // 积分最多 → 优先策略会先选它（正是问题所在）
+	p.SetCredits("tu2", 500)
+
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("第一次请求应走 tu2 成功，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if got := calls.get("tu1", ""); got != 1 {
+		t.Fatalf("tu1 只应被打 1 次，实际 %d 次", got)
+	}
+	time.Sleep(40 * time.Millisecond) // 冷却（20ms）到期
 	if st, _ := p.Status("tu1"); st.Cooling {
-		t.Fatalf("流内 4011 也只应冷却模型，账号不应整体冷却，实际 status=%+v", st)
+		t.Fatalf("tu1 冷却应已到期，实际 %+v", st)
 	}
-	if !p.ModelCooling("tu1", "model-a") {
-		t.Fatal("model-a 应在 tu1 上处于模型级冷却")
+
+	// 第二发：tu1 已可用且积分更多，但它最近被限流过 → 仍应优先 tu2。
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("第二次请求应走 tu2 成功，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if got := calls.get("tu1", ""); got != 1 {
+		t.Fatalf("被限流过的 tu1 冷却到期后不应立刻被重新选中，实际 %d 次", got)
+	}
+	if got := calls.get("tu2", ""); got != 2 {
+		t.Fatalf("tu2 应服务两次请求，实际 %d 次", got)
 	}
 }
 
@@ -1270,6 +1425,40 @@ func TestModelUnavailableRemovedFromCandidatesAndList(t *testing.T) {
 	}
 	if calls["summary"] != 1 {
 		t.Fatalf("第二次请求不应再试 summary，实际 calls=%v", calls)
+	}
+}
+
+// TestUnavailableModelTriedOnceNotPerAccount：4023「当前模式不可用」与账号无关，
+// 第一个账号发现后就必须换候选模型，不能再拿同一个模型去试其余账号
+// （之前 switch 里写 break 只跳出 switch，结果每个账号都白打一次）。
+func TestUnavailableModelTriedOnceNotPerAccount(t *testing.T) {
+	calls := &traeAcctCalls{}
+	tr := traeMultiAccountHost(t, testTraeTwoModels, calls, func(acct, m string, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if m == "model-a" {
+			_, _ = w.Write([]byte("event:error\ndata:{\"code\":4023,\"message\":\"model model-a is unavailable for current mode\",\"extra\":null}\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte(testTraeOKBody))
+	})
+	h, p := traeMultiAccountHandler(t, tr, 3)
+	p.SetCredits("tu1", 1000)
+	p.SetCredits("tu2", 800)
+	p.SetCredits("tu3", 600)
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("model-a 不可用后应切到 model-b，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if got := calls.get("tu1", "model-a") + calls.get("tu2", "model-a") + calls.get("tu3", "model-a"); got != 1 {
+		t.Fatalf("不可用模型只应被试探 1 次（不按账号重复），实际 %d 次", got)
+	}
+	if st, _ := p.Status("tu1"); st.Cooling {
+		t.Fatalf("4023 与账号无关，不应冷却账号，实际 %+v", st)
 	}
 }
 

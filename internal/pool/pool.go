@@ -89,14 +89,17 @@ type ModelCool struct {
 
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
-	UID            string    `json:"uid"`
-	Nickname       string    `json:"nickname,omitempty"`
-	Credits        int64     `json:"credits"`
-	Cooling        bool      `json:"cooling"`
-	Until          time.Time `json:"until,omitempty"`
-	Reason         string    `json:"reason,omitempty"`
-	Disabled       bool      `json:"disabled"`
-	ErrCount       int       `json:"err_count,omitempty"`
+	UID      string    `json:"uid"`
+	Nickname string    `json:"nickname,omitempty"`
+	Credits  int64     `json:"credits"`
+	Cooling  bool      `json:"cooling"`
+	Until    time.Time `json:"until,omitempty"`
+	Reason   string    `json:"reason,omitempty"`
+	Disabled bool      `json:"disabled"`
+	ErrCount int       `json:"err_count,omitempty"`
+	// RateHits 连续被上游限流（429 / 4011）的次数，成功一次即清零。
+	// 用于限流冷却的指数退避：60s → 2m → 4m …（见 CooldownRate）。
+	RateHits       int       `json:"rate_hits,omitempty"`
 	LastCheckinOK  bool      `json:"last_checkin_ok,omitempty"`
 	LastCheckinAt  time.Time `json:"last_checkin_at,omitempty"`
 	LastCheckinMsg string    `json:"last_checkin_msg,omitempty"`
@@ -118,6 +121,7 @@ type entry struct {
 	reason   string
 	until    time.Time
 	errCount int
+	rateHits int // 连续限流次数（成功即清零），用于冷却指数退避
 
 	modelCool map[string]ModelCool // 模型名 → 该账号上的模型级冷却
 
@@ -157,6 +161,7 @@ type accountState struct {
 	Disabled       bool      `json:"disabled"`
 	Reason         string    `json:"reason,omitempty"`
 	Until          time.Time `json:"until,omitempty"`
+	RateHits       int       `json:"rate_hits,omitempty"`
 	LastCheckinOK  bool      `json:"last_checkin_ok,omitempty"`
 	LastCheckinAt  time.Time `json:"last_checkin_at,omitempty"`
 	LastCheckinMsg string    `json:"last_checkin_msg,omitempty"`
@@ -289,6 +294,21 @@ func (p *Pool) healthyLocked(now time.Time, tried map[string]bool, model string)
 		}
 		out = append(out, e)
 	}
+	// 优先只用「最近没被上游限流过」的账号（rateHits == 0）：
+	// 被限流过的账号冷却到期后仍排在后面，只有在没有干净账号时才拿来试探。
+	// 否则每次退避到期都会先撞一次 4011，白白把冷却期拉长，
+	// 客户端看到的就是「好账号明明在服务，却还在被限流账号上折腾」。
+	if len(out) > 1 {
+		clean := make([]*entry, 0, len(out))
+		for _, e := range out {
+			if e.rateHits == 0 {
+				clean = append(clean, e)
+			}
+		}
+		if len(clean) > 0 {
+			return clean
+		}
+	}
 	return out
 }
 
@@ -396,8 +416,45 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 		e.until = time.Now().Add(d)
 		e.reason = reason
 		e.errCount = 0
+		e.rateHits = 0 // 显式冷却（额度/禁用类）取代限流退避，重置退避计数
 	}
 	p.saveLocked()
+}
+
+// CooldownRate 以指数退避方式冷却账号：第 1 次 base，第 2 次 2×base，依次翻倍，
+// 最长 max（max < base 时按 base 处理）。返回本次实际冷却时长。
+//
+// 用于上游限流类错误（TraeWork 4011 / WorkBuddy 429）：这类状态在账号侧是
+// **整号**生效 —— 同账号换任何模型都一样被拒，实测静默数分钟仍不放开。
+// 固定 60s 冷却会让账号每隔一分钟被重新打一遍，客户端重试一多就永远卡在
+// 限流里；退避 + 成功即清零（NoteSuccess）既避免反复折腾，又能在上游恢复后
+// 自动把账号接回来。
+func (p *Pool) CooldownRate(uid string, base, max time.Duration, reason string) time.Duration {
+	if base <= 0 {
+		base = time.Minute
+	}
+	if max < base {
+		max = base
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return 0
+	}
+	e.rateHits++
+	d := base
+	for i := 1; i < e.rateHits && d < max; i++ {
+		d *= 2
+	}
+	if d > max {
+		d = max
+	}
+	e.until = time.Now().Add(d)
+	e.reason = reason
+	e.errCount = 0
+	p.saveLocked()
+	return d
 }
 
 // CooldownModel 只冷却指定账号上的指定模型至 now+d，同账号其它模型仍可被选中。
@@ -462,6 +519,7 @@ func (p *Pool) Reenable(uid string) {
 		e.reason = ""
 		e.until = time.Time{}
 		e.errCount = 0
+		e.rateHits = 0
 		e.modelCool = nil
 	}
 	p.saveLocked()
@@ -477,6 +535,7 @@ func (p *Pool) ReenableIfCredits(uid string, remain int64) {
 			e.until = time.Time{}
 			e.reason = ""
 			e.errCount = 0
+			e.rateHits = 0
 			e.modelCool = nil // 签到到账后同时解除模型级冷却
 		}
 	}
@@ -524,6 +583,7 @@ func (p *Pool) NoteSuccess(uid string) {
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		e.errCount = 0
+		e.rateHits = 0 // 服务成功 → 限流退避归零
 	}
 }
 
@@ -584,6 +644,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Reason:          e.reason,
 		Disabled:        e.disabled,
 		ErrCount:        e.errCount,
+		RateHits:        e.rateHits,
 		LastCheckinOK:   e.lastCheckinOK,
 		LastCheckinAt:   e.lastCheckinAt,
 		LastCheckinMsg:  e.lastCheckinMsg,
@@ -613,6 +674,7 @@ func (p *Pool) load() {
 			disabled:       s.Disabled,
 			reason:         s.Reason,
 			until:          s.Until,
+			rateHits:       s.RateHits,
 			lastCheckinOK:  s.LastCheckinOK,
 			lastCheckinAt:  s.LastCheckinAt,
 			lastCheckinMsg: s.LastCheckinMsg,
@@ -647,6 +709,7 @@ func (p *Pool) saveLocked() {
 			Disabled:       e.disabled,
 			Reason:         e.reason,
 			Until:          e.until,
+			RateHits:       e.rateHits,
 			LastCheckinOK:  e.lastCheckinOK,
 			LastCheckinAt:  e.lastCheckinAt,
 			LastCheckinMsg: e.lastCheckinMsg,

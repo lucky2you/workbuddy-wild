@@ -498,7 +498,10 @@ CoolHard  CoolSoft  CoolErr      Disabled
 
 - `healthy(now)` = `!disabled && (until 为零 或 now >= until)`
 - **模型级冷却（v0.7.6+）**：`auto-free` / `auto-nofree` 合成模型在 `ErrHardCredit`（额度/权益不足）时，不冷却整个账号，而是调用 `pool.CooldownModel(uid, model, ...)` 只冷却该账号上的该模型；同账号的其它候选模型仍可继续服务（`PickExcludingModel` / `ModelCooling` 按 `(uid, model)` 过滤）。显式指定模型名的 `ErrHardCredit` 仍走账号级冷却。
-- **访问拒绝也只冷模型（v0.7.7+）**：TraeWork 的 `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}` 被 `Classify` 归为 `ErrSoftRate`，但它不是账号额度问题、也不是账号整体限流（实测一次 auto 扫号里 4 个互不相干的账号 1.3 秒内依次被拒）。`handler.applySoftRate` 因此按 `accessRejectedMsg` 分流：命中 `4011` / `access_rejected` 时只 `CooldownModel`（软冷却时长），否则（真 429）仍冷却整个账号。否则一次拒绝就把整个平台打黑：账号全冷却后剩余候选 `pickForUser` 直接返回 nil，一个请求都发不出去（日志表现为 `chat attempt N/51` 之后没有 `chat pick`）。
+- **限流是账号级，并按次数退避（v0.7.7+）**：TraeWork 的 `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}` 与流内 `solo error code=4011 msg=...requests have exceeded the rate limit...` 是**同一个限流**，`Classify` / `SOLOStreamError.Kind()` 归为 `ErrSoftRate`。实测（2026-12-30）它作用于**整个账号**：被拒账号换 `glm-5.2` / `kimi-k3` 都 4011，同一时刻另一账号两个模型都 200，静默 2 分钟仍不解封。因此 `handler.applySoftRate` 一律做账号级冷却，调用 `pool.CooldownRate(uid, SoftCooldown, RateMaxCooldown(默认 5m), reason)` 做指数退避（60s → 2m → 4m → 触顶 5m；上限要短于"上游限流窗口"，否则一次全号限流会让整个平台长时间变暗），`pool.NoteSuccess` / `Cooldown` / `Reenable` 会清零退避计数（`RateHits`）。
+  另外 `pool.healthyLocked` / `handler.pickLeastSessions` 都做 `RateHits==0` 优先：被限流过的账号冷却到期后仍排在干净账号之后，只在没有干净账号时才拿来试探。否则每轮退避到期都先撞一次 4011（被限流账号往往正是积分最多、优先策略最先选中的那些），冷却被一次次拉长。
+  反例警示：曾按「模型级」冷却 4011（只 `CooldownModel`），结果一次 auto 扫号按「21 个候选 × 每个账号」的粒度反复撞同一限流 —— 实测 5 分钟内 4 个账号共 340+ 次 403，越试越死，客户端表现就是「TraeWork 一直不可用」。
+- **单请求上游调用上限（v0.7.7+）**：合成模型 `auto-*` 的候选链最长 50 项，异常时一条请求本可打出上百次上游请求。`handler` 对同一平台在**单次请求**内的上游调用上限设为 `perPlatformUpstreamCap = 20`，超出即放弃该平台剩余候选并记 `chat platform upstream cap`，避免把已限流的账号打得更死。
 - **不可用模型黑名单（v0.7.7+）**：上游明确回「当前模式不可用」的模型（TraeWork `{"code":4023,"message":"model X is unavailable for current mode"}`，`summary` 就是这种）按 `ErrBadModel` 处理（不冷却账号），同时 `handler.markModelUnavailable` 记 6h 并让 `fetchRuntimeModels` 过滤掉 —— `/v1/models` 与 `auto-*` 候选都看不到它，避免每次请求都先白试一遍（1 候选 × 最多 N 账号）。
 - **冷却账号仍参与签到**（以便恢复）；**Disabled 账号不参与签到**；签到到账（`ReenableIfCredits(remain>0)`）会同时清除账号级与模型级冷却
 - **重新登录恢复**：Disabled 只能由人工重登恢复——GUI `completeLogin` / `completeTraeLogin` 与 admin 登录成功后调用 `pool.Reenable(uid)`，清除 `disabled` / `reason` / `until` / `errCount` / `modelCool` 并落盘。面板上禁用账号卡片直接提供「重新登录」按钮（复用 `StartLoginFor`）。
@@ -1498,6 +1501,7 @@ type accountState struct {
     Disabled        bool      `json:"disabled"`
     Reason          string    `json:"reason,omitempty"`
     Until           time.Time `json:"until,omitempty"`   // 冷却截止时间（冷却结束自动恢复正常）
+    RateHits        int       `json:"rate_hits,omitempty"` // 连续被限流次数（成功/显式冷却即清零），限流冷却指数退避用
     LastCheckinOK   bool      `json:"last_checkin_ok,omitempty"`
     LastCheckinAt   time.Time `json:"last_checkin_at,omitempty"`
     LastCheckinMsg  string    `json:"last_checkin_msg,omitempty"`
@@ -1509,7 +1513,7 @@ type accountState struct {
 
 > ⚠️ **`rr_last` 就是 §6.2 提到的「游标写回 state.json」的那个游标**——负载均衡策略靠它在重启后仍能接着轮转。
 
-对外的展示结构是 `pool.Status`（含 `UID/Nickname/Credits/Cooling/Until/Reason/Disabled/ErrCount/LastCheckin*/ModelCooling` 等），它是 `accountState` 的**读视图 + 补充字段**，不直接落盘。
+对外的展示结构是 `pool.Status`（含 `UID/Nickname/Credits/Cooling/Until/Reason/Disabled/ErrCount/RateHits/LastCheckin*/ModelCooling` 等），它是 `accountState` 的**读视图 + 补充字段**，不直接落盘。
 
 ### D.3 `auth.Auth`（`internal/auth/auth.go`）——凭证文件格式
 

@@ -49,9 +49,12 @@ type Config struct {
 	MaxRotate    int
 	HardCooldown time.Duration
 	SoftCooldown time.Duration
-	ErrThreshold int
-	ErrCooldown  time.Duration
-	RefreshSkew  time.Duration
+	// RateMaxCooldown 是「上游限流」冷却指数退避的上限（0 = 30m）。
+	// 首次限流只冷 SoftCooldown，同一账号连续被限流则翻倍，最长到这里。
+	RateMaxCooldown time.Duration
+	ErrThreshold    int
+	ErrCooldown     time.Duration
+	RefreshSkew     time.Duration
 }
 
 // Handler 主路由。
@@ -129,37 +132,40 @@ func accountHealthy(p *pool.Pool, uid, model string) bool {
 	return !p.ModelCooling(uid, model)
 }
 
-// applySoftRate 处理 soft_rate 类错误。
+// applySoftRate 处理 soft_rate 类错误（上游限流 / 访问拒绝 / 额度类 429）。
 //
-// 分两种：真正的限流（429 / 上游明确让你慢点）冷却整个账号；
-// 上游对「账号 + 模型」的访问拒绝（TraeWork 4011）只冷却该模型，
-// 让同账号的其它模型继续服务（见 accessRejectedMsg）。
+// ★ 结论（TraeWork agent-v3 实测，2026-12-30）：4011 是**账号级**限流，
+// 不是「账号 + 模型」级。同一个被限流的账号，换任何一个模型都照样被拒
+// （glm-5.2 / kimi-k3 实测一致："requests have exceeded the rate limit"），
+// 而同一时刻另一个账号跑同一模型一切正常；静默 2 分钟后仍不解封。
+// 因此必须冷却**整个账号**，否则一次 auto 扫号会按「每个候选模型 × 每个账号」
+// 的粒度重复撞同一个限流（实测 21 个 traework 候选 × 4 账号，5 分钟内 340+ 次
+// 403，越扫越死，客户端看起来就是「一直不可用」）。
+//
+// 冷却用指数退避（SoftCooldown → 2× → 4× … 上限 RateMaxCooldown）：
+// 固定 60s 会让被限流的账号每分钟被重新打一遍；退避期间账号直接不参与选号，
+// 请求会立刻落到真正可用的账号上，成功一次即清零（pool.NoteSuccess）。
 func (h *Handler) applySoftRate(rt *Runtime, uid, model, msg string) {
+	reason := "429 rate limit"
 	if accessRejectedMsg(msg) {
-		rt.Pool.CooldownModel(uid, model, pool.CoolSoft, h.cfg.SoftCooldown, "上游访问拒绝(4011)")
-		log.Printf("chat model cooldown platform=%s uid=%s model=%q reason=access_rejected (keep account)",
-			rt.Kind, uid, model)
-		return
+		reason = "上游限流(4011)"
 	}
-	rt.Pool.Cooldown(uid, pool.CoolSoft, h.cfg.SoftCooldown, "429 rate limit")
+	d := rt.Pool.CooldownRate(uid, h.cfg.SoftCooldown, h.cfg.RateMaxCooldown, reason)
+	log.Printf("chat account cooldown platform=%s uid=%s model=%q reason=%s duration=%s (rate limit, whole account)",
+		rt.Kind, uid, model, reason, d)
 }
 
-// accessRejectedMsg 判断 soft_rate 类错误是否属于上游对「该账号 + 该模型」的访问
-// 拒绝，而不是账号额度/整体限流。
+// accessRejectedMsg 判断 soft_rate 类错误是否属于 TraeWork 的限流拒绝（4011）。
 //
-// ★ 实测（TraeWork agent-v3，2026-12-30 16:12:39）：一次 auto-nofree 扫号里 4 个
-// 互不相干的账号在 1.3 秒内依次收到
+// 实测原文（agent-v3）：
 //
-//	HTTP 403 {"code":4011,"message":"access_rejected [U002]"}
+//	HTTP 403 {"code":4011,"message":"access_rejected [U002]"}                            // 未开流
+//	solo error code=4011 msg=We're sorry, your requests have exceeded the rate limit.     // 流内
 //
-// 响应里没有任何内容。这是**上游对该次访问的拒绝**（高频请求触发），同账号的
-// 其它模型依然可用；旧实现按「429 短冷却」把整个账号拉黑 60s，于是 4 次拒绝就
-// 让整个平台无号可用 —— 后续几十个 traework 候选模型一个请求都发不出去
-// （面板上表现为「啥都没干就进入冷却」）。
+// 两者是同一个限流，作用于**整个账号**（判定依据见 applySoftRate）。
+// 本函数只负责识别形态，用于把冷却原因写成「上游限流(4011)」。
 //
-// 因此这类错误只做**模型级**冷却（CooldownModel），不冷却账号本身。
-//
-// 两种上游形态都要认：HTTP 响应的 JSON `"code":4011`，以及流内
+// 两种形态都要认：HTTP 响应的 JSON `"code":4011`，以及流内
 // SOLOStreamError.Error() 的 `code=4011`（后者出现在 Aggregate / 流中途）。
 func accessRejectedMsg(msg string) bool {
 	lower := strings.ToLower(msg)
@@ -250,9 +256,7 @@ func (h *Handler) pickForUser(rt *Runtime, user, model string, tried map[string]
 // 普通选号策略，保证不因 UID 序导致永远选中同一个账号。
 func (h *Handler) pickLeastSessions(rt *Runtime, model string, tried map[string]bool) *auth.Auth {
 	counts := h.accountBindCount(rt.Kind)
-	best := (*auth.Auth)(nil)
-	bestCount := int(^uint(0) >> 1)
-	anyHealthy := false
+	var healthy []pool.Status
 	for _, st := range rt.Pool.List() {
 		if tried[st.UID] || st.Disabled || st.Cooling || st.Credits <= 0 {
 			continue
@@ -260,16 +264,33 @@ func (h *Handler) pickLeastSessions(rt *Runtime, model string, tried map[string]
 		if rt.Pool.ModelCooling(st.UID, model) {
 			continue
 		}
-		anyHealthy = true
+		healthy = append(healthy, st)
+	}
+	if len(healthy) == 0 {
+		return rt.Pool.PickExcludingModel(tried, model)
+	}
+	// 与 pool.healthyLocked 一致：优先只用最近没被上游限流过的账号，
+	// 免得被限流账号（rate_hits > 0）一到期就把会话又拽回去撞 4011。
+	cands := healthy
+	if len(healthy) > 1 {
+		clean := make([]pool.Status, 0, len(healthy))
+		for _, st := range healthy {
+			if st.RateHits == 0 {
+				clean = append(clean, st)
+			}
+		}
+		if len(clean) > 0 {
+			cands = clean
+		}
+	}
+	best := (*auth.Auth)(nil)
+	bestCount := int(^uint(0) >> 1)
+	for _, st := range cands {
 		if c := counts[st.UID]; c < bestCount {
 			bestCount = c
 			best = rt.Pool.AuthByUID(st.UID)
 		}
 	}
-	if !anyHealthy {
-		return rt.Pool.PickExcludingModel(tried, model)
-	}
-	// 所有候选都不存在？best 一定非 nil（anyHealthy=true 时至少一个被赋值）。
 	if best != nil {
 		return best
 	}
@@ -290,6 +311,9 @@ func NewHandler(cfg Config) *Handler {
 	}
 	if cfg.SoftCooldown <= 0 {
 		cfg.SoftCooldown = 60 * time.Second
+	}
+	if cfg.RateMaxCooldown <= 0 {
+		cfg.RateMaxCooldown = 5 * time.Minute
 	}
 	if cfg.ErrThreshold <= 0 {
 		cfg.ErrThreshold = 3
@@ -541,9 +565,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	origBody := body
 
 	var lastErr error
+	// perPlatformUpstreamCap 是单次请求对同一平台的上游调用上限：异常时
+	// （候选模型全部被拒、账号全被限流）一个 auto 请求本可以打出 50~150 次
+	// 上游请求（实测 21 个 traework 候选 × 3~4 个账号），把本来就限流的账号
+	// 打得更死。达到上限就放弃该平台剩余候选，必要时换平台继续。
+	const perPlatformUpstreamCap = 20
+	upstreamCalls := map[provider.Kind]int{}
 attemptsLoop:
 	for ai, att := range attempts {
 		rt := att.rt
+		if isSynthetic && upstreamCalls[rt.Kind] >= perPlatformUpstreamCap {
+			log.Printf("chat platform upstream cap platform=%s calls=%d, skip remaining candidates",
+				rt.Kind, upstreamCalls[rt.Kind])
+			continue
+		}
 		// 每个候选平台都要把 model 改成该平台的具体模型名（从原始 body 重写）。
 		body, err = rewriteModel(origBody, att.model)
 		if err != nil {
@@ -586,6 +621,7 @@ attemptsLoop:
 				}
 				log.Printf("refresh success platform=%s uid=%s expires_at=%d", rt.Kind, acct.UID, acct.ExpiresAt)
 			}
+			upstreamCalls[rt.Kind]++
 			rc, status, respBody, terr := rt.Upstream.ChatStream(acct, body)
 			if terr != nil {
 				var cre interface{ ClientRequestError() bool }
@@ -628,7 +664,9 @@ attemptsLoop:
 					if isSynthetic {
 						log.Printf("chat bad-model on synthetic candidate platform=%s model=%q, failover to next candidate",
 							rt.Kind, att.model)
-						break // 退出本平台账号轮换，进入下一个候选平台
+						// 注意：必须 continue 外层，换成 break 只跳出 switch，
+						// 会拿同一个调不通的模型继续试下一个账号（白打 N 次上游）。
+						continue attemptsLoop
 					}
 					break attemptsLoop
 				default:
@@ -713,6 +751,9 @@ attemptsLoop:
 						if !isSynthetic {
 							break attemptsLoop
 						}
+						// 合成模型：该模型换号也一样调不通，直接换下一个候选，
+						// 不要拿它继续试其它账号。
+						continue attemptsLoop
 					default:
 						rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 					}

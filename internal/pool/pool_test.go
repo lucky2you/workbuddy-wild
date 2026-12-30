@@ -291,6 +291,60 @@ func TestNoteSuccessResetsCounter(t *testing.T) {
 	}
 }
 
+// TestCooldownRateBackoffEscalates：限流冷却必须指数退避，否则被上游限流的账号
+// 会每分钟被重新打一遍（实测 TraeWork 4011 静默 2 分钟仍不解封，固定 60s 冷却
+// 只会让它一直撞限流）；成功一次即回到最短冷却。
+func TestCooldownRateBackoffEscalates(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	base, max := 60*time.Second, 10*time.Minute
+	want := []time.Duration{
+		60 * time.Second,
+		120 * time.Second,
+		240 * time.Second,
+		480 * time.Second,
+		600 * time.Second, // 触顶
+		600 * time.Second, // 保持上限
+	}
+	for i, w := range want {
+		if got := p.CooldownRate("u1", base, max, "上游限流(4011)"); got != w {
+			t.Fatalf("第 %d 次限流冷却=%s, 期望 %s", i+1, got, w)
+		}
+	}
+	if st, _ := p.Status("u1"); !st.Cooling || st.Reason != "上游限流(4011)" || st.RateHits != len(want) {
+		t.Fatalf("status=%+v", st)
+	}
+	p.NoteSuccess("u1")
+	if got := p.CooldownRate("u1", base, max, "上游限流(4011)"); got != base {
+		t.Fatalf("成功一次后退避应归零，实际 %s", got)
+	}
+	// 显式冷却（额度不足 / 重登）同样重置退避计数。
+	p.Cooldown("u1", CoolHard, time.Hour, "余额/权益不足")
+	if got := p.CooldownRate("u1", base, max, "上游限流(4011)"); got != base {
+		t.Fatalf("显式冷却后应重置退避，实际 %s", got)
+	}
+}
+
+// TestPickPrefersCleanAccountOverRateLimited：被上游限流过的账号即使冷却到期、
+// 积分更多，也要排在"没被限流过"的账号后面（只在没有干净账号时才试探）。
+func TestPickPrefersCleanAccountOverRateLimited(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{UID: "u2"})
+	p.SetCredits("u1", 1000)
+	p.SetCredits("u2", 100)
+	p.CooldownRate("u1", 5*time.Millisecond, time.Minute, "上游限流(4011)")
+	time.Sleep(20 * time.Millisecond) // 冷却到期
+	if got := p.Pick(); got == nil || got.UID != "u2" {
+		t.Fatalf("pick=%+v want u2（u1 被限流过，应排后面）", got)
+	}
+	// 干净账号也没了（冷却中）→ 才回头试探被限流过的账号。
+	p.Cooldown("u2", CoolSoft, time.Hour, "test")
+	if got := p.Pick(); got == nil || got.UID != "u1" {
+		t.Fatalf("pick=%+v want u1（无干净账号时才试探）", got)
+	}
+}
+
 func TestList(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{UID: "u1", Nickname: "nick1"})
