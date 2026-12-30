@@ -168,8 +168,17 @@ const RateHitDecay = 10 * time.Minute
 // （直到成功一次自动清零），不再每 10 分钟回来撞一次 4011 把流式请求打断。
 const RateHitSticky = 5
 
+// RateHitStickyTTL 是连击标记的最长压制时间。
+//
+// 不能永久压制：网关级瞬时 4011（所有账号同时被拒）会在一个健康账号上留下
+// 连续 5 次记录（实测 2026-12-30 21:26 的 2380 账号：积分 503、探针正常，
+// 却因 rate_hits=5 被当成长期限流永远排在后面）。超过该时长后允许它重新
+// 作为普通候选（仍按 last_rate_at / rate_hits 排序），成功一次即清零；
+// 真正长期限流的账号再被选中时会继续累计，重新进入连击压制。
+const RateHitStickyTTL = time.Hour
+
 // recentlyLimited 表示该账号处于「被上游限流过、暂时不该再优先使用」的状态：
-// 要么还在 RateHitDecay 窗口内，要么连击已达 RateHitSticky。
+// 要么还在 RateHitDecay 窗口内，要么连击已达 RateHitSticky 且未超过 StickyTTL。
 func (e *entry) recentlyLimited(now time.Time) bool {
 	return Status{RateHits: e.rateHits, LastRateAt: e.lastRateAt}.RecentlyLimited(now)
 }
@@ -179,11 +188,11 @@ func (s Status) RecentlyLimited(now time.Time) bool {
 	if s.RateHits == 0 {
 		return false
 	}
-	if s.RateHits >= RateHitSticky {
-		return true // 连击过多：判定为长期限流，等成功一次再恢复优先权
-	}
 	if s.LastRateAt.IsZero() {
 		return false // 旧状态文件没有该字段：按已恢复处理
+	}
+	if s.RateHits >= RateHitSticky {
+		return now.Sub(s.LastRateAt) < RateHitStickyTTL
 	}
 	return now.Sub(s.LastRateAt) < RateHitDecay
 }
@@ -649,6 +658,7 @@ func (p *Pool) NoteSuccess(uid string) {
 	if e, ok := p.byUID[uid]; ok {
 		e.errCount = 0
 		e.rateHits = 0 // 服务成功 → 限流退避归零
+		p.saveLocked()
 	}
 }
 

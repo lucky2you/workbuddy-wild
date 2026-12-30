@@ -39,6 +39,9 @@ func lookup(prefix string) (string, bool, bool) {
 			return FirstSSEContent(prefix), true, false
 		}
 	}
+	if SSEEventName(prefix, "error") {
+		return prefix, true, true
+	}
 	return "", false, false
 }
 
@@ -106,6 +109,35 @@ func TestSniffInBandErrorNoFalsePositiveOnOrdinaryText(t *testing.T) {
 	got, _ := io.ReadAll(rc)
 	if string(got) != sse {
 		t.Fatalf("内容被破坏: %q", string(got))
+	}
+}
+
+// ★ 回归（2026-12-30）：agent-v3 的 8KB 前置事件里已经带有 "task_id"、
+// event:agent_identity、event:task_created 等标记，但真正的 4011 event:error
+// 要到 12~14KB 才出现。嗅探不得因为这些前置标记提前放行，
+// 否则错误帧会漏进 HTTP 200 流（客户端收到 event: error 4011）。
+func TestSniffInBandErrorNotReleasedByV3Preamble(t *testing.T) {
+	preamble := "id:1\nevent:agent_identity\ndata:{\"agent_type\":\"solo_agent\",\"agent_run_id\":\"run-1\"}\n\n" +
+		"id:2\nevent:task_created\ndata:{\"task_id\":\"task-1\",\"agent_run_id\":\"run-1\"}\n\n" +
+		"id:3\nevent:model_config\ndata:{\"config_name\":\"" + strings.Repeat("m", 8000) + "\"}\n\n" +
+		"id:4\nevent:agent_status\ndata:{\"status\":\"running\"}\n\n" +
+		"id:5\nevent:history\ndata:{\"history_data\":{\"messages\":{\"raw_messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}}}\n\n"
+	errFrame := "id:7\nevent:error\ndata:{\"code\":4011,\"message\":\"We're sorry, your requests have exceeded the rate limit.\",\"extra\":null}\n\n"
+	sse := preamble + errFrame
+	if len(preamble) < minSniffBeforeRelease {
+		t.Fatalf("测试前置数据应 >= %d 字节，实际 %d", minSniffBeforeRelease, len(preamble))
+	}
+	for _, pieces := range []int{1, 5, 30} {
+		rc, msg, hit := SniffInBandError(sseReader(sse, pieces), lookup, 64<<10, 2*time.Second)
+		if !hit {
+			t.Fatalf("碎片数 %d：v3 前置后到 4011 未被识别（提前放行）", pieces)
+		}
+		if rc != nil {
+			t.Fatalf("碎片数 %d：命中时应返回 nil reader", pieces)
+		}
+		if !strings.Contains(msg, "4011") {
+			t.Fatalf("碎片数 %d：错误消息 %q 缺少 4011", pieces, msg)
+		}
 	}
 }
 

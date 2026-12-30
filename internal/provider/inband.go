@@ -144,6 +144,12 @@ func SniffInBandError(rc io.ReadCloser, lookup InBandErrorLookup, limit int, wai
 			//
 			// 同时要求事件完整（以空行结尾），否则跨 chunk 的错误文本会被
 			// 误判成正常内容。
+			//
+			// ★ 2026-12-30 修正：只认**真正的模型输出**标记。agent-v3 的正常
+			// 前置事件（agent_identity / task_created / model_config / history）
+			// 在 8KB 时已包含 "task_id"、"raw_messages"、event:agent_identity、
+			// event:task_created，但随后还可能跟 event:error 4011（实测在 12~14KB），
+			// 若拿这些前置标记提前放行，错误帧会被漏到 200 流里。
 			if !pending && len(buf) >= minSniffBeforeRelease {
 				if idx := bytes.LastIndex(buf, []byte("\n\n")); idx >= 0 {
 					head := buf[:idx]
@@ -151,10 +157,11 @@ func SniffInBandError(rc io.ReadCloser, lookup InBandErrorLookup, limit int, wai
 						bytes.Contains(head, []byte(`"reasoning_content"`)) ||
 						bytes.Contains(head, []byte(`"finish_reason"`)) ||
 						bytes.Contains(head, []byte(`"thought"`)) ||
-						bytes.Contains(head, []byte(`"raw_messages"`)) ||
-						bytes.Contains(head, []byte(`"task_id"`)) ||
-						bytes.Contains(head, []byte(`event:agent_identity`)) ||
-						bytes.Contains(head, []byte(`event:task_created`)) {
+						bytes.Contains(head, []byte(`event:thought`)) ||
+						bytes.Contains(head, []byte(`event:output`)) ||
+						bytes.Contains(head, []byte(`event:message`)) ||
+						bytes.Contains(head, []byte(`event:tool_call`)) ||
+						bytes.Contains(head, []byte(`event:turn_completion`)) {
 						break
 					}
 				}

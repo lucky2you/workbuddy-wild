@@ -341,10 +341,19 @@ func TestRateHitDecayReleasesCleanPriority(t *testing.T) {
 	if (Status{RateHits: 0}).RecentlyLimited(time.Now()) {
 		t.Fatal("rateHits=0 不应判定为 recently limited")
 	}
-	// 连击达阈值：即便很久没再限流，也一直排在干净账号之后（直到成功一次清零）。
+	// 连击达阈值：超过 10 分钟衰减窗口后仍压制，但最多压制 RateHitStickyTTL，
+	// 避免网关级瞬时 4011 把健康账号永久打入冷宫（实测 2380 被冤枉）。
+	st = Status{RateHits: RateHitSticky, LastRateAt: time.Now().Add(-RateHitStickyTTL - time.Minute)}
+	if st.RecentlyLimited(time.Now()) {
+		t.Fatalf("连击标记超过 %s 后应释放", RateHitStickyTTL)
+	}
 	st = Status{RateHits: RateHitSticky, LastRateAt: time.Now().Add(-24 * time.Hour)}
+	if st.RecentlyLimited(time.Now()) {
+		t.Fatal("超过 StickyTTL 的旧连击不应永久压制")
+	}
+	st = Status{RateHits: RateHitSticky, LastRateAt: time.Now().Add(-time.Minute)}
 	if !st.RecentlyLimited(time.Now()) {
-		t.Fatalf("连击达 %d 应判定为长期限流", RateHitSticky)
+		t.Fatalf("连击达 %d 且仍在 StickyTTL 内应判定为长期限流", RateHitSticky)
 	}
 	// 旧状态文件没有 last_rate_at：少量连击按已恢复处理，避免历史脏数据压着账号。
 	if (Status{RateHits: 2}).RecentlyLimited(time.Now()) {

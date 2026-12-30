@@ -95,6 +95,20 @@ func (h *Handler) bindAccount(user string, kind provider.Kind, uid string) {
 	byKind[kind] = uid
 }
 
+// unbindAccount 清除会话在当前平台上对指定账号的绑定（仅当当前绑定正是该账号时）。
+// 用于请求失败后撤销选号阶段的占位绑定：绑定只应在账号成功服务后保留。
+func (h *Handler) unbindAccount(user string, kind provider.Kind, uid string) {
+	if user == "" {
+		return
+	}
+	h.sessMu.Lock()
+	defer h.sessMu.Unlock()
+	byKind := h.sessBind[user]
+	if byKind != nil && byKind[kind] == uid {
+		delete(byKind, kind)
+	}
+}
+
 // boundAccount 返回 user 在当前平台的绑定账号（无则空串）。
 func (h *Handler) boundAccount(user string, kind provider.Kind) string {
 	if user == "" {
@@ -107,20 +121,6 @@ func (h *Handler) boundAccount(user string, kind provider.Kind) string {
 		return ""
 	}
 	return byKind[kind]
-}
-
-// accountBindCount 统计每个账号当前被多少会话绑定（跨 user，按平台）。
-// 用于会话首次选号时的"最少使用优先"：让新会话落到当前负载最低的账号。
-func (h *Handler) accountBindCount(kind provider.Kind) map[string]int {
-	h.sessMu.RLock()
-	defer h.sessMu.RUnlock()
-	m := map[string]int{}
-	for _, byKind := range h.sessBind {
-		if uid, ok := byKind[kind]; ok {
-			m[uid]++
-		}
-	}
-	return m
 }
 
 // accountHealthy 判断账号是否可选（未禁用、未冷却，且指定模型在该账号上未冷却）。
@@ -310,19 +310,45 @@ func (h *Handler) anyRuntimeHealthyExcept(exclude provider.Kind) bool {
 // model 用于过滤该模型在账号上的独立冷却（同账号其它模型不受影响）。
 func (h *Handler) pickForUser(rt *Runtime, user, model string, tried map[string]bool) *auth.Auth {
 	if u := h.boundAccount(user, rt.Kind); u != "" && !tried[u] && accountHealthy(rt.Pool, u, model) {
-		return rt.Pool.AuthByUID(u)
+		// 即使绑定账号冷却已到期，只要它最近刚被限流过，也不继续复用它：
+		// 否则绑定会绕过 pool 的「干净账号优先 / 长期限流压制」，让同一会话
+		// 每次解冻都继续撞 4011。
+		if st, ok := rt.Pool.Status(u); ok && !st.RecentlyLimited(time.Now()) {
+			return rt.Pool.AuthByUID(u)
+		}
 	}
 	if user == "" {
 		return rt.Pool.PickExcludingModel(tried, model)
 	}
-	return h.pickLeastSessions(rt, model, tried)
+	return h.pickLeastSessions(rt, user, model, tried)
 }
 
 // pickLeastSessions 会话首次选号：从可用（未禁用、未冷却、指定模型未冷却、
-// 有积分）且未试过的账号里，选当前被会话绑定数**最少**者。绑定数相同时回退
-// 普通选号策略，保证不因 UID 序导致永远选中同一个账号。
-func (h *Handler) pickLeastSessions(rt *Runtime, model string, tried map[string]bool) *auth.Auth {
-	counts := h.accountBindCount(rt.Kind)
+// 有积分）且未试过的账号里挑选，并在同一把锁内把会话占位绑定到选中的账号。
+//
+// 规则：
+//   - 优先只用最近没被上游限流过的账号；全部最近被限流时，按 last_rate_at 更早
+//     （更久没被限流）→ rate_hits 更少 → 绑定数更少排序，避免刚被限流/长期
+//     4011 的账号被反复选中；
+//   - 干净账号之间按当前绑定会话数最少 → 最久未被使用（LRU）→ UID 排序。
+//
+// 在锁内立即登记绑定是并发安全的关键：否则多个并发的新会话会看到同一份
+// “绑定数最少”快照而全部选中同一个账号（实测 5 个并发请求全选了已限流的
+// 7194，全部 4011）。若请求最终失败，绑定账号会被冷却而自动失效，下次
+// 请求重新选号并覆盖绑定。
+func (h *Handler) pickLeastSessions(rt *Runtime, user, model string, tried map[string]bool) *auth.Auth {
+	h.sessMu.Lock()
+	defer h.sessMu.Unlock()
+	if h.sessBind == nil {
+		h.sessBind = map[string]map[provider.Kind]string{}
+	}
+	counts := map[string]int{}
+	for _, byKind := range h.sessBind {
+		if uid, ok := byKind[rt.Kind]; ok {
+			counts[uid]++
+		}
+	}
+	now := time.Now()
 	var healthy []pool.Status
 	for _, st := range rt.Pool.List() {
 		if tried[st.UID] || st.Disabled || st.Cooling || st.Credits <= 0 {
@@ -339,8 +365,8 @@ func (h *Handler) pickLeastSessions(rt *Runtime, model string, tried map[string]
 	// 与 pool.healthyLocked 一致：优先只用最近没被上游限流过的账号，
 	// 免得刚被限流的账号一解冻就把会话又拽回去撞 4011（10 分钟无新限流即视为恢复）。
 	cands := healthy
+	allLimited := false
 	if len(healthy) > 1 {
-		now := time.Now()
 		clean := make([]pool.Status, 0, len(healthy))
 		for _, st := range healthy {
 			if !st.RecentlyLimited(now) {
@@ -349,20 +375,53 @@ func (h *Handler) pickLeastSessions(rt *Runtime, model string, tried map[string]
 		}
 		if len(clean) > 0 {
 			cands = clean
+		} else {
+			allLimited = true
+		}
+	} else if len(healthy) == 1 {
+		allLimited = healthy[0].RecentlyLimited(now)
+	}
+	better := func(a, b pool.Status) bool {
+		if allLimited {
+			// 都被限流过：连击已达 sticky 阈值的（长期 4011）排后；
+			// 其余按 last_rate_at 更早（更久没被限流）→ rate_hits 更少排序。
+			aSticky := a.RateHits >= pool.RateHitSticky
+			bSticky := b.RateHits >= pool.RateHitSticky
+			if aSticky != bSticky {
+				return !aSticky
+			}
+			if !a.LastRateAt.Equal(b.LastRateAt) {
+				return a.LastRateAt.Before(b.LastRateAt)
+			}
+			if a.RateHits != b.RateHits {
+				return a.RateHits < b.RateHits
+			}
+		}
+		if counts[a.UID] != counts[b.UID] {
+			return counts[a.UID] < counts[b.UID]
+		}
+		if !a.LastUsedAt.Equal(b.LastUsedAt) {
+			return a.LastUsedAt.Before(b.LastUsedAt)
+		}
+		return a.UID < b.UID
+	}
+	best := cands[0]
+	for _, st := range cands[1:] {
+		if better(st, best) {
+			best = st
 		}
 	}
-	best := (*auth.Auth)(nil)
-	bestCount := int(^uint(0) >> 1)
-	for _, st := range cands {
-		if c := counts[st.UID]; c < bestCount {
-			bestCount = c
-			best = rt.Pool.AuthByUID(st.UID)
-		}
+	acct := rt.Pool.AuthByUID(best.UID)
+	if acct == nil {
+		return rt.Pool.PickExcludingModel(tried, model)
 	}
-	if best != nil {
-		return best
+	byKind := h.sessBind[user]
+	if byKind == nil {
+		byKind = map[provider.Kind]string{}
+		h.sessBind[user] = byKind
 	}
-	return rt.Pool.PickExcludingModel(tried, model)
+	byKind[rt.Kind] = best.UID
+	return acct
 }
 
 func NewHandler(cfg Config) *Handler {
@@ -672,8 +731,10 @@ attemptsLoop:
 				// 而不是立刻把请求丢给别的平台或返回 503。网关级瞬时限流 1~3 分钟即恢复，
 				// 等待重试的成功率远高于立刻失败 —— 而客户端「失败即立刻重试」的风暴，
 				// 恰恰是让账号一直被限流的主要原因。
-				// 仅在**别的平台也没有可用账号**时才等：否则别的平台能立刻服务，白等只会加延迟。
-				if !waited && !h.anyRuntimeHealthyExcept(rt.Kind) {
+				// 仅在**别的平台也没有可用账号**、且本请求还没在本平台撞过限流/错误时才等：
+				// 本请求刚把本平台账号打到 4011 冷却时，再原地等它们的 30s 冷却只会让
+				// 客户端白等一截、再撞同一批 4011；应立刻把机会让给下一个候选/平台。
+				if !waited && upstreamCalls[rt.Kind] == 0 && !h.anyRuntimeHealthyExcept(rt.Kind) {
 					if d := rt.Pool.TimeUntilHealthy(tried, att.model); d > 0 && d <= h.cfg.NoHealthyWait {
 						waited = true
 						log.Printf("chat wait for account recovery platform=%s model=%q wait=%s",
@@ -715,6 +776,7 @@ attemptsLoop:
 					} else {
 						rt.Pool.Cooldown(acct.UID, pool.CoolErr, h.cfg.ErrCooldown, "refresh: "+err.Error())
 					}
+					h.unbindAccount(sessionID, rt.Kind, acct.UID)
 					continue
 				}
 				if err := acct.SaveAtomic(); err != nil {
@@ -732,9 +794,12 @@ attemptsLoop:
 				}
 				lastErr = terr
 				rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
+				h.unbindAccount(sessionID, rt.Kind, acct.UID)
 				continue
 			}
 			if status >= 400 {
+				// 非 2xx 都表示该账号本次没有成功服务：撤销选号阶段的占位绑定。
+				h.unbindAccount(sessionID, rt.Kind, acct.UID)
 				kind := rt.Upstream.Classify(status, string(respBody))
 				switch kind {
 				case provider.ErrHardCredit:
@@ -783,15 +848,23 @@ attemptsLoop:
 			}
 			defer rc.Close()
 			if peek.Stream {
-				rt.Pool.NoteSuccess(acct.UID)
 				// 会话亲和：只有账号成功服务才固化绑定，保证绑定始终是健康账号。
-				h.bindAccount(sessionID, rt.Kind, acct.UID)
+				// 注意：选号阶段已为会话做了占位绑定（防并发扎堆），流成功时这里
+				// 再次确认；流内出错时占位会随账号冷却在下一次选号时被覆盖。
+				//
 				// 流式路径：上游可能在流**中途**才发错误（超出嗅探预读窗口的
 				// 场景）。StreamErrors 让实现方把这类错误回调出来，
 				// 以便按类别冷却账号 —— 否则错误只以 SSE 事件形式下发给
 				// 客户端，账号状态却仍被记为"成功"。
+				//
+				// ★ NoteSuccess 必须等流结束且**没有任何流内错误**后再调用：
+				// 以前的顺序是流开始前就 NoteSuccess（清零 rateHits），随后流内
+				// 4011 又把 rateHits 加回 1 —— 连续 4011 账号的 rateHits 永远
+				// 到不了 RateHitSticky，每次冷却到期又被优先选中。
+				acked := false
 				if se, ok := rt.Upstream.(provider.StreamErrorReporter); ok {
-					_ = se.StreamWithError(w, rc, func(kind provider.ErrKind, msg string) {
+					streamErr := se.StreamWithError(w, rc, func(kind provider.ErrKind, msg string) {
+						acked = true
 						// 【诊断】流中途才出现的上游业务错误：ChatStream 的嗅探窗口
 						// 没抓到，只能在这里看到。没有这行日志时，账号冷却看起来
 						// 就是「无缘无故」发生的（骨架位置见 §6.3 说明）。
@@ -825,15 +898,28 @@ attemptsLoop:
 							rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 						}
 					})
+					if !acked && streamErr == nil {
+						rt.Pool.NoteSuccess(acct.UID)
+						h.bindAccount(sessionID, rt.Kind, acct.UID)
+					} else {
+						h.unbindAccount(sessionID, rt.Kind, acct.UID)
+					}
 					return
 				}
-				_ = rt.Upstream.Stream(w, rc)
+				streamErr := rt.Upstream.Stream(w, rc)
+				if streamErr == nil {
+					rt.Pool.NoteSuccess(acct.UID)
+					h.bindAccount(sessionID, rt.Kind, acct.UID)
+				} else {
+					h.unbindAccount(sessionID, rt.Kind, acct.UID)
+				}
 				return
 			}
 			resp, err := rt.Upstream.Aggregate(rc)
 			if err != nil {
 				// 非流式聚合遇到上游事件流内业务错误（如 200 + event:error 4011）：
 				// 按错误类别冷却/轮换账号，而不是直接 502。
+				h.unbindAccount(sessionID, rt.Kind, acct.UID)
 				var ke interface{ Kind() provider.ErrKind }
 				if errors.As(err, &ke) {
 					kind := ke.Kind()

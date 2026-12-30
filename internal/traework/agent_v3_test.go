@@ -732,6 +732,80 @@ func TestChatStreamAgentV3ErrorFrame4011(t *testing.T) {
 	}
 }
 
+// v3LargePreamble 构造与真实 agent-v3 相同量级（>12KB）的正常前置事件：
+// 8KB 处已含 task_id / raw_messages / event:agent_identity / event:task_created，
+// 但真正的模型输出（event:thought）要到后面才出现。
+func v3LargePreamble() string {
+	return v3SSEEvent("agent_identity", `{"agent_type":"solo_agent","agent_run_id":"run-1"}`) +
+		v3SSEEvent("task_created", `{"task_id":"task-1","agent_run_id":"run-1"}`) +
+		v3SSEEvent("model_config", `{"config_name":"Doubao-Seed-2.1-Turbo","padding":"`+strings.Repeat("m", 9000)+`"}`) +
+		v3SSEEvent("agent_status", `{"status":"running"}`) +
+		v3SSEEvent("history", `{"history_data":{"messages":{"raw_messages":[{"role":"user","content":"`+strings.Repeat("h", 3000)+`"}]}}}`) +
+		v3SSEEvent("metadata", `{"run_id":"run-1"}`) +
+		v3SSEEvent("timing_cost", `{"cost":1}`)
+}
+
+// ★ 回归（2026-12-30）：v3 大前置（>12KB）之后才到 event:error 4011，
+// ChatStream 的嗅探必须识别为 400 + ErrSoftRate，绝不能提前放行成 200 流。
+func TestChatStreamAgentV3LargePreambleLate4011(t *testing.T) {
+	preamble := v3LargePreamble()
+	if len(preamble) < 12<<10 {
+		t.Fatalf("测试前置数据应 >= 12KB，实际 %d", len(preamble))
+	}
+	const errFrame = "id:7\nevent:error\ndata:{\"code\":4011,\"message\":\"We're sorry, your requests have exceeded the rate limit.\",\"extra\":null}\n\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, preamble+errFrame)
+	}))
+	defer srv.Close()
+	c := New()
+	c.HTTP = srv.Client()
+	c.AgentHost = srv.URL
+	body, _ := json.Marshal(map[string]any{
+		"model":    "traework/Doubao-Seed-2.1-Turbo",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	rc, status, respBody, err := c.ChatStream(v3TestAuth(), body)
+	if err != nil || rc != nil || status != http.StatusBadRequest {
+		t.Fatalf("rc=%v status=%d body=%s err=%v", rc, status, respBody, err)
+	}
+	if !strings.Contains(string(respBody), "4011") || Classify(status, string(respBody)) != provider.ErrSoftRate {
+		t.Fatalf("body=%q kind=%v", respBody, Classify(status, string(respBody)))
+	}
+}
+
+// 正常 v3 流（大前置 + thought/output）必须原样无损放行，不能因嗅探破坏字节。
+func TestChatStreamAgentV3LargePreambleNormalLossless(t *testing.T) {
+	sse := v3LargePreamble() +
+		v3SSEEvent("thought", `{"thought":"","reasoning_content":"thinking..."}`) +
+		v3SSEEvent("output", `{"content":"hello","response":"hello"}`) +
+		v3SSEEvent("token_usage", `{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}`) +
+		v3SSEEvent("turn_completion", `{"task_completion":true}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, sse)
+	}))
+	defer srv.Close()
+	c := New()
+	c.HTTP = srv.Client()
+	c.AgentHost = srv.URL
+	body, _ := json.Marshal(map[string]any{
+		"model":    "traework/Doubao-Seed-2.1-Turbo",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	rc, status, respBody, err := c.ChatStream(v3TestAuth(), body)
+	if err != nil || rc == nil || status != http.StatusOK {
+		t.Fatalf("rc=%v status=%d body=%s err=%v", rc, status, respBody, err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(got) != sse {
+		t.Fatalf("正常 v3 流被破坏: got=%d bytes want=%d bytes", len(got), len(sse))
+	}
+}
+
 func v3SSEEvent(event, data string) string {
 	return "event:" + event + "\ndata:" + data + "\n\n"
 }

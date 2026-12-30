@@ -1264,6 +1264,9 @@ func TestRateLimitCoolsWholeAccount(t *testing.T) {
 // 文案是 SOLOStreamError.Error() 的 `code=4011` 形态，而不是 JSON `"code":4011`。
 // 这条路径之前一行日志都没有，账号却"凭空"进了冷却；现在它同样按账号级冷却处理，
 // 并记录 chat aggregate in-band error 日志。
+// 2026-12-30 起，v3 大前置（>12KB）后的晚到 4011 会被 ChatStream 嗅探直接拦成
+// HTTP 400 并走上面的账号级冷却/换号路径；流中途（嗅探窗口之后）的错误仍由
+// StreamWithError 回调处理（见下一条 stream 用例）。
 func TestMidStreamRateLimitCoolsAccount(t *testing.T) {
 	// 超过嗅探窗口后才发 event:error，强制走 Aggregate 的流内错误路径。
 	pad := strings.Repeat("x", 4096)
@@ -1406,6 +1409,161 @@ func TestRateLimitedAccountDeprioritized(t *testing.T) {
 	}
 	if got := calls.get("tu2", ""); got != 2 {
 		t.Fatalf("tu2 应服务两次请求，实际 %d 次", got)
+	}
+}
+
+// TestChatStreamRetriesWhenV3PreambleLate4011：真实 v3 形态 —— 200 响应先发
+// >12KB 正常前置（含 task_id/raw_messages/agent_identity/task_created），随后
+// 才发 event:error 4011。旧嗅探被前置标记提前放行，HTTP 200 直接把 4011 错误
+// 事件吐给客户端；修复后 ChatStream 应识别为 400 ErrSoftRate，冷却该账号并
+// 在同一个请求内换健康账号返回正常 SSE。
+func TestChatStreamRetriesWhenV3PreambleLate4011(t *testing.T) {
+	calls := &traeAcctCalls{}
+	tr := traeMultiAccountHost(t, testTraeTwoModels, calls, func(acct, m string, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if acct == "tu1" {
+			_, _ = w.Write([]byte(
+				"id:1\nevent:agent_identity\ndata:{\"agent_type\":\"solo_agent\",\"agent_run_id\":\"run-1\"}\n\n" +
+					"id:2\nevent:task_created\ndata:{\"task_id\":\"task-1\",\"agent_run_id\":\"run-1\"}\n\n" +
+					"id:3\nevent:model_config\ndata:{\"config_name\":\"" + strings.Repeat("m", 8000) + "\"}\n\n" +
+					"id:4\nevent:history\ndata:{\"history_data\":{\"messages\":{\"raw_messages\":[{\"role\":\"user\",\"content\":\"" + strings.Repeat("h", 3000) + "\"}]}}}\n\n" +
+					"id:5\nevent:timing_cost\ndata:{\"cost\":1}\n\n" +
+					"id:6\nevent:error\ndata:{\"code\":4011,\"message\":\"We're sorry, your requests have exceeded the rate limit.\",\"extra\":null}\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte(testTraeOKBody))
+	})
+	h, p := traeMultiAccountHandler(t, tr, 2)
+	p.SetCredits("tu1", 1000)
+	p.SetCredits("tu2", 500)
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto-nofree","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("应换健康账号返回 200，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "event: error") || strings.Contains(body, "4011") {
+		t.Fatalf("200 流里不应出现 4011 错误事件:\n%s", body)
+	}
+	if !strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("缺少正常结束标记:\n%s", body)
+	}
+	if st, _ := p.Status("tu1"); !st.Cooling || !strings.Contains(st.Reason, "4011") {
+		t.Fatalf("tu1 应因 4011 整体冷却，实际 %+v", st)
+	}
+	if got := calls.get("tu1", ""); got != 1 {
+		t.Fatalf("tu1 只应被打 1 次，实际 %d", got)
+	}
+	if got := calls.get("tu2", "model-a"); got != 1 {
+		t.Fatalf("tu2 应接手 model-a，实际 %d", got)
+	}
+}
+
+// TestStreamInBandErrorDoesNotResetRateHits：流中途 4011 不能让 rateHits 被
+// NoteSuccess 提前清零 —— 否则连续 4011 的账号永远攒不到 RateHitSticky。
+func TestStreamInBandErrorDoesNotResetRateHits(t *testing.T) {
+	calls := &traeAcctCalls{}
+	tr := traeMultiAccountHost(t, testTraeTwoModels, calls, func(acct, m string, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if acct == "tu1" {
+			// 超过嗅探窗口（>64KB 且 wait 8s 内）之后才发错误，强制走 StreamWithError。
+			pad := strings.Repeat("x", 4096)
+			var b strings.Builder
+			for i := 0; i < 20; i++ {
+				b.WriteString("event:output\ndata:{\"content\":\"" + pad + "\",\"response\":\"" + pad + "\"}\n\n")
+			}
+			b.WriteString("event:error\ndata:{\"code\":4011,\"message\":\"We're sorry, your requests have exceeded the rate limit.\"}\n\n")
+			_, _ = w.Write([]byte(b.String()))
+			return
+		}
+		_, _ = w.Write([]byte(testTraeOKBody))
+	})
+	p := testPoolWith(&auth.Auth{UID: "tu1", AccessToken: "tat-tu1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{
+		Runtimes: map[provider.Kind]*Runtime{provider.TraeWork: {
+			Kind: provider.TraeWork, Pool: p, Upstream: tr, StaticModels: TraeWorkStaticModels(),
+		}},
+		MaxRotate:    1,
+		RateCooldown: 5 * time.Millisecond,
+	})
+	// 连续多次请求都先选 tu1（唯一账号，冷却极短），验证 rateHits 只增不减。
+	for i := 1; i <= 3; i++ {
+		time.Sleep(15 * time.Millisecond)
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"auto-nofree","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("第 %d 次 code=%d", i, rec.Code)
+		}
+		st, _ := p.Status("tu1")
+		if st.RateHits != i {
+			t.Fatalf("第 %d 次后 rateHits=%d，应连续累计（不能被 NoteSuccess 提前清零）", i, st.RateHits)
+		}
+	}
+}
+
+// TestPickForUserSkipsRecentlyLimitedBinding：会话绑定的账号即使冷却到期，
+// 只要最近被限流过（仍在 RateHitDecay 窗口 / sticky 内），也不能因绑定而绕过
+// 干净账号优先规则被复用。
+func TestPickForUserSkipsRecentlyLimitedBinding(t *testing.T) {
+	p := testPoolWith(
+		&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999},
+	)
+	p.SetCredits("u1", 1000)
+	p.SetCredits("u2", 500)
+	h := NewHandler(Config{Pool: p, Upstream: upstream.New(), MaxRotate: 1})
+	h.bindAccount("sess-1", provider.WorkBuddy, "u1")
+	p.CooldownRate("u1", 5*time.Millisecond, "上游限流(4011)")
+	time.Sleep(20 * time.Millisecond)
+
+	rt := h.cfg.Runtimes[provider.WorkBuddy]
+	got := h.pickForUser(rt, "sess-1", "glm-5.2", map[string]bool{})
+	if got == nil || got.UID != "u2" {
+		t.Fatalf("绑定账号最近被限流过，应改选干净账号 u2，实际 %+v", got)
+	}
+}
+
+// TestPickLeastSessionsConcurrentNewSessionsSpread：并发的新会话不得因看到同一份
+// "绑定数最少"快照而全部选中同一个账号（实测 5 个并发全选了限流账号）。
+func TestPickLeastSessionsConcurrentNewSessionsSpread(t *testing.T) {
+	p := testPoolWith(
+		&auth.Auth{UID: "a1", AccessToken: "t1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "a2", AccessToken: "t2", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "a3", AccessToken: "t3", ExpiresAt: 9999999999},
+	)
+	h := NewHandler(Config{Pool: p, Upstream: upstream.New(), MaxRotate: 1})
+	rt := h.cfg.Runtimes[provider.WorkBuddy]
+
+	const n = 30
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	picked := map[string]int{}
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			u := fmt.Sprintf("sess-%d", i)
+			a := h.pickForUser(rt, u, "glm-5.2", map[string]bool{})
+			if a == nil {
+				return
+			}
+			mu.Lock()
+			picked[a.UID]++
+			mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	for _, uid := range []string{"a1", "a2", "a3"} {
+		if picked[uid] != n/3 {
+			t.Fatalf("并发新会话未均匀分散：%v", picked)
+		}
 	}
 }
 
