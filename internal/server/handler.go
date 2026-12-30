@@ -49,12 +49,18 @@ type Config struct {
 	MaxRotate    int
 	HardCooldown time.Duration
 	SoftCooldown time.Duration
-	// RateMaxCooldown 是「上游限流」冷却指数退避的上限（0 = 30m）。
-	// 首次限流只冷 SoftCooldown，同一账号连续被限流则翻倍，最长到这里。
-	RateMaxCooldown time.Duration
-	ErrThreshold    int
-	ErrCooldown     time.Duration
-	RefreshSkew     time.Duration
+	// RateCooldown 是「上游限流」（TraeWork 4011 / WorkBuddy 429）的账号冷却时长
+	// （0 = 30s）。**固定时长、不做指数退避**：4011 有两种形态，其中网关级瞬时
+	// 限流会让所有账号几秒内一起 4011，1~3 分钟自行恢复；若按次数退避到 5~30 分钟，
+	// 上游早已恢复而我们这边还在冷却，客户端看到的就是「一直限流」。
+	// 短冷却 + 请求侧短暂等待重试，能在网关恢复后立刻把账号接回来。
+	RateCooldown time.Duration
+	// NoHealthyWait 是「整池都在冷却」时单条请求最多愿意等待恢复的时长（0 = 25s）。
+	// 在这段时间内请求会等到最早一个账号解冻后立刻重试，而不是直接失败/换平台。
+	NoHealthyWait time.Duration
+	ErrThreshold  int
+	ErrCooldown   time.Duration
+	RefreshSkew   time.Duration
 }
 
 // Handler 主路由。
@@ -142,17 +148,38 @@ func accountHealthy(p *pool.Pool, uid, model string) bool {
 // 的粒度重复撞同一个限流（实测 21 个 traework 候选 × 4 账号，5 分钟内 340+ 次
 // 403，越扫越死，客户端看起来就是「一直不可用」）。
 //
-// 冷却用指数退避（SoftCooldown → 2× → 4× … 上限 RateMaxCooldown）：
-// 固定 60s 会让被限流的账号每分钟被重新打一遍；退避期间账号直接不参与选号，
-// 请求会立刻落到真正可用的账号上，成功一次即清零（pool.NoteSuccess）。
+// 冷却用**固定短时长**（RateCooldown，默认 30s），不做指数退避：
+// 4011 除了「账号自身额度/频率上限」外，还存在网关级瞬时形态 —— 几秒内所有账号
+// 同时 4011、1~3 分钟后自行恢复。指数退避会把一次网关抖动放大成整个池子 5~30 分钟
+// 不可用（上游早恢复了、我们还在冷却），客户端看到的就是「一直限流」。
+// 所以这里统一短冷 + 请求侧短暂等待重试（见 chatCompletions 的 no-healthy 等待）。
+// 被限流过的账号会记 rateHits/lastRateAt，冷却到期后仍排在干净账号之后（见
+// pool.healthyLocked），避免反复先撞限流；10 分钟无新限流即视为恢复。
 func (h *Handler) applySoftRate(rt *Runtime, uid, model, msg string) {
 	reason := "429 rate limit"
-	if accessRejectedMsg(msg) {
+	d := h.cfg.RateCooldown
+	switch {
+	case accessRejectedMsg(msg):
 		reason = "上游限流(4011)"
+	case quotaExhaustedMsg(msg):
+		// 「额度已用尽」（WorkBuddy 429 + code 14018）不是瞬时限流，而是账号额度耗尽，
+		// 短时间内重试必然还是 429。用较长的 ErrCooldown（默认 10m），否则每 30s 就会
+		// 把该平台所有账号重新打一遍（实测一次 40 请求的压测里白打了上百次 429）。
+		reason = "额度已用尽"
+		d = h.cfg.ErrCooldown
 	}
-	d := rt.Pool.CooldownRate(uid, h.cfg.SoftCooldown, h.cfg.RateMaxCooldown, reason)
+	d = rt.Pool.CooldownRate(uid, d, reason)
 	log.Printf("chat account cooldown platform=%s uid=%s model=%q reason=%s duration=%s (rate limit, whole account)",
 		rt.Kind, uid, model, reason, d)
+}
+
+// quotaExhaustedMsg 判断是否为「额度已用尽」类错误（账号额度耗尽，非瞬时限流）。
+//
+//	WorkBuddy: HTTP 429 {"error":{"data":{"code":14018,"msg":"额度已用尽，请访问以下链接，购买加量包…"}}}
+func quotaExhaustedMsg(msg string) bool {
+	return strings.Contains(msg, "14018") ||
+		strings.Contains(msg, "额度已用尽") ||
+		strings.Contains(msg, "额度用尽")
 }
 
 // accessRejectedMsg 判断 soft_rate 类错误是否属于 TraeWork 的限流拒绝（4011）。
@@ -235,6 +262,46 @@ func (h *Handler) filterUnavailable(rt *Runtime, infos []provider.ModelInfo) []p
 	return out
 }
 
+// logNoHealthy 打印「该平台当前没有可用账号」的账号摘要（每条请求每平台一次）。
+// 有了它，界面/日志上「被限流冷却」可以直接对应到具体账号与解除时间，
+// 不用再靠猜（旧日志只显示一个个候选被跳过，看不出原因）。
+func (h *Handler) logNoHealthy(rt *Runtime, model string) {
+	parts := make([]string, 0, 8)
+	for _, st := range rt.Pool.List() {
+		switch {
+		case st.Disabled:
+			parts = append(parts, st.UID+"=disabled")
+		case st.Cooling:
+			parts = append(parts, fmt.Sprintf("%s=cooling[%s] until %s",
+				st.UID, st.Reason, st.Until.Format("15:04:05")))
+		default:
+			parts = append(parts, st.UID+"=ok")
+		}
+	}
+	log.Printf("chat no healthy account platform=%s model=%q accounts=[%s]",
+		rt.Kind, model, strings.Join(parts, " "))
+}
+
+// anyRuntimeHealthyExcept 报告「除 exclude 外是否还有任一平台当前有可用账号」
+// （只看账号是否未禁用/未冷却/有积分，不看具体模型）。
+//
+// 用途：整池冷却时是否值得「等待恢复」。只有**所有平台**都没号可服务时才值得等；
+// 否则别的平台能立刻服务，等待只会白白增加延迟（实测：WorkBuddy 四个账号额度
+// 用尽冷却 5 分钟时，每条 auto 请求都在 workbuddy 平台白等 30s 才轮到 traework）。
+func (h *Handler) anyRuntimeHealthyExcept(exclude provider.Kind) bool {
+	for kind, rt := range h.cfg.Runtimes {
+		if kind == exclude || rt == nil || rt.Pool == nil {
+			continue
+		}
+		for _, st := range rt.Pool.List() {
+			if !st.Disabled && !st.Cooling && st.Credits > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // pickForUser 按会话亲和挑选账号：优先复用该 user 已绑定的健康账号；
 // 无绑定时（新会话首次选号）：
 //   - 有会话标识 → 最少使用优先，让不同会话分散到不同账号
@@ -270,12 +337,13 @@ func (h *Handler) pickLeastSessions(rt *Runtime, model string, tried map[string]
 		return rt.Pool.PickExcludingModel(tried, model)
 	}
 	// 与 pool.healthyLocked 一致：优先只用最近没被上游限流过的账号，
-	// 免得被限流账号（rate_hits > 0）一到期就把会话又拽回去撞 4011。
+	// 免得刚被限流的账号一解冻就把会话又拽回去撞 4011（10 分钟无新限流即视为恢复）。
 	cands := healthy
 	if len(healthy) > 1 {
+		now := time.Now()
 		clean := make([]pool.Status, 0, len(healthy))
 		for _, st := range healthy {
-			if st.RateHits == 0 {
+			if !st.RecentlyLimited(now) {
 				clean = append(clean, st)
 			}
 		}
@@ -312,8 +380,11 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.SoftCooldown <= 0 {
 		cfg.SoftCooldown = 60 * time.Second
 	}
-	if cfg.RateMaxCooldown <= 0 {
-		cfg.RateMaxCooldown = 5 * time.Minute
+	if cfg.RateCooldown <= 0 {
+		cfg.RateCooldown = 30 * time.Second
+	}
+	if cfg.NoHealthyWait <= 0 {
+		cfg.NoHealthyWait = 35 * time.Second
 	}
 	if cfg.ErrThreshold <= 0 {
 		cfg.ErrThreshold = 3
@@ -571,6 +642,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 打得更死。达到上限就放弃该平台剩余候选，必要时换平台继续。
 	const perPlatformUpstreamCap = 20
 	upstreamCalls := map[provider.Kind]int{}
+	noHealthyLogged := map[provider.Kind]bool{}
+	waited := false // 整池冷却时的"等待恢复"每条请求只做一次
 attemptsLoop:
 	for ai, att := range attempts {
 		rt := att.rt
@@ -595,7 +668,35 @@ attemptsLoop:
 			// 绑定账号冷却/失败则回退普通选号（允许跨会话串用）。
 			acct := h.pickForUser(rt, sessionID, att.model, tried)
 			if acct == nil {
-				break // 该平台无健康账号 → 交给外层切下一个候选平台
+				// 整池都在冷却：如果最早一个账号很快就能解冻，就先等它（每条请求只等一次），
+				// 而不是立刻把请求丢给别的平台或返回 503。网关级瞬时限流 1~3 分钟即恢复，
+				// 等待重试的成功率远高于立刻失败 —— 而客户端「失败即立刻重试」的风暴，
+				// 恰恰是让账号一直被限流的主要原因。
+				// 仅在**别的平台也没有可用账号**时才等：否则别的平台能立刻服务，白等只会加延迟。
+				if !waited && !h.anyRuntimeHealthyExcept(rt.Kind) {
+					if d := rt.Pool.TimeUntilHealthy(tried, att.model); d > 0 && d <= h.cfg.NoHealthyWait {
+						waited = true
+						log.Printf("chat wait for account recovery platform=%s model=%q wait=%s",
+							rt.Kind, att.model, d.Round(time.Millisecond))
+						timer := time.NewTimer(d + 200*time.Millisecond)
+						select {
+						case <-timer.C:
+						case <-r.Context().Done():
+							timer.Stop()
+							return
+						}
+						acct = h.pickForUser(rt, sessionID, att.model, tried)
+					}
+				}
+				if acct == nil {
+					// 该平台无健康账号 → 交给外层切下一个候选平台。
+					// 每个平台每条请求只记一次摘要，便于直接看出是"全在冷却"还是"没号"。
+					if !noHealthyLogged[rt.Kind] {
+						noHealthyLogged[rt.Kind] = true
+						h.logNoHealthy(rt, att.model)
+					}
+					break
+				}
 			}
 			// 【诊断】选号结果：记录会话标识、平台、账号 UID（仅 UID/nickname，无 token），
 			// 以及该请求是否命中会话绑定（bound）。用于排查"多发会话为何共用一个账号"。
@@ -669,6 +770,11 @@ attemptsLoop:
 						continue attemptsLoop
 					}
 					break attemptsLoop
+				case provider.ErrNotAccount:
+					// agent 侧失败（回合未产出 / 想调子 agent 工具）：账号没问题，
+					// 不冷却、不计错；换下一个账号（同一候选模型）再试一次。
+					log.Printf("chat not-account platform=%s uid=%s model=%q: %s",
+						rt.Kind, acct.UID, att.model, provider.TruncateText(string(respBody), 160))
 				default:
 					rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 				}
@@ -711,6 +817,10 @@ attemptsLoop:
 								h.markModelUnavailable(rt, att.model)
 							}
 							log.Printf("stream in-band bad-model uid=%s: %s", acct.UID, msg)
+						case provider.ErrNotAccount:
+							// agent 侧业务失败（回合未产出 / 想调子 agent 工具）：账号没问题，
+							// 不冷却、不计错。流已经发给客户端了，这里只能记日志。
+							log.Printf("stream in-band not-account uid=%s: %s", acct.UID, provider.TruncateText(msg, 160))
 						default:
 							rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 						}
@@ -754,6 +864,11 @@ attemptsLoop:
 						// 合成模型：该模型换号也一样调不通，直接换下一个候选，
 						// 不要拿它继续试其它账号。
 						continue attemptsLoop
+					case provider.ErrNotAccount:
+						// agent 侧业务失败（回合未产出 / 想调子 agent 工具）：账号没问题，
+						// 不冷却、不计错；换下一个账号（同一候选模型）再试一次。
+						lastErr = &provider.Error{Kind: kind, Status: http.StatusBadGateway, Msg: err.Error()}
+						continue
 					default:
 						rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 					}

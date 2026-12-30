@@ -69,6 +69,15 @@ var inBandPatterns = []provider.InBandPattern{
 	},
 }
 
+// notAccountBody 判断错误正文是否属于「与账号无关的 agent 侧失败」。
+// 见 solosse.go SOLOStreamError.Kind 的同名判定。
+func notAccountBody(lower string) bool {
+	return strings.Contains(lower, "turn_unfinished") ||
+		strings.Contains(lower, "trae_task_unavailable") ||
+		strings.Contains(lower, "ended its turn unfinished") ||
+		strings.Contains(lower, "no sub-agent tool")
+}
+
 // inBandErrorLookup 供 provider.SniffInBandError 使用的判定函数。
 func inBandErrorLookup(prefix string) (string, bool, bool) {
 	lower := strings.ToLower(prefix)
@@ -95,6 +104,14 @@ func Classify(status int, body string) provider.ErrKind {
 	if reV3Code4011.MatchString(body) || strings.Contains(lower, "access_rejected [u002]") ||
 		strings.Contains(lower, "exceeded the rate limit") {
 		return provider.ErrSoftRate
+	}
+	// agent 侧业务失败（与账号无关，不冷却、不计错）优先判定：
+	//   turn_unfinished        这一回合 agent 没产出任何内容
+	//   trae_task_unavailable  agent 想调用子 agent 工具，本代理没有工具回路
+	// 二者嗅探命中后归一化成 400 + 原文，若落到 inBandErrorMarkers 会被当作
+	// ErrBadModel，语义上不准确（换号重试是可能成功的）。
+	if notAccountBody(lower) {
+		return provider.ErrNotAccount
 	}
 	// 正文内错误（由 SniffInBandError 归一化成 400 + 原文）优先判定。
 	for _, m := range inBandErrorMarkers {

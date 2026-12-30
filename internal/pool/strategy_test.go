@@ -160,8 +160,8 @@ func TestPickExpireTieBreakByCredits(t *testing.T) {
 func TestPickExpireUnknownExpiryLast(t *testing.T) {
 	p := New("")
 	p.SetStrategy(StrategyExpire)
-	p.Add(&auth.Auth{UID: "u1", ExpiresAt: 0})                             // 未知
-	p.Add(&auth.Auth{UID: "u2", ExpiresAt: time.Now().Unix() + 86400})     // 明天
+	p.Add(&auth.Auth{UID: "u1", ExpiresAt: 0})                         // 未知
+	p.Add(&auth.Auth{UID: "u2", ExpiresAt: time.Now().Unix() + 86400}) // 明天
 	p.SetCredits("u1", 9999)
 	p.SetCredits("u2", 1)
 	if got := p.Pick(); got == nil || got.UID != "u2" {

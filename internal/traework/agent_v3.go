@@ -69,7 +69,7 @@ func mustParseAgentV3Profile(raw []byte) agentV3ProfileData {
 // 例如：一期不支持图片、messages 结构非法、account token 为空。
 type AgentV3Error struct{ Msg string }
 
-func (e *AgentV3Error) Error() string             { return e.Msg }
+func (e *AgentV3Error) Error() string            { return e.Msg }
 func (e *AgentV3Error) ClientRequestError() bool { return true }
 
 func agentV3Err(format string, args ...any) error {
@@ -993,43 +993,43 @@ func BuildAgentV3Request(acct *auth.Auth, payload map[string]any, opts AgentV3Op
 	query := agentV3Str(ui["query"])
 	sessionID := randHex(12)
 	body := map[string]any{
-		"agent_id":        nil,
-		"tunnel_id":       nil,
-		"is_custom_model": false,
-		"provider":        "",
-		"conversation_id": convID,
-		"session_id":      sessionID,
-		"user_id":         acct.UID,
-		"device_id":       acct.DeviceID,
-		"ide_version":     V3ClientVersion,
-		"plugin_channel":  "stable_cn",
-		"agent_type":      "solo_agent",
-		"function":        "solo_agent",
-		"config_name":     baseModel,
-		"model_name":      baseModel,
-		"config_source":   1,
-		"agent_version":   "v3",
-		"mode_type":       2,
-		"is_solo_mode":    true,
-		"session_type":    "side_chat",
+		"agent_id":              nil,
+		"tunnel_id":             nil,
+		"is_custom_model":       false,
+		"provider":              "",
+		"conversation_id":       convID,
+		"session_id":            sessionID,
+		"user_id":               acct.UID,
+		"device_id":             acct.DeviceID,
+		"ide_version":           V3ClientVersion,
+		"plugin_channel":        "stable_cn",
+		"agent_type":            "solo_agent",
+		"function":              "solo_agent",
+		"config_name":           baseModel,
+		"model_name":            baseModel,
+		"config_source":         1,
+		"agent_version":         "v3",
+		"mode_type":             2,
+		"is_solo_mode":          true,
+		"session_type":          "side_chat",
 		"permission_profile_id": "auto_approval",
 		"extra": map[string]any{
 			"auth_token": token,
 			"user_scope": "marscode",
 		},
-		"query":                query,
-		"user_input":           ui,
-		"history_id_list":      []any{},
-		"missing_history":      nil,
-		"available_tool_list":  availableToolList(tools),
-		"mcp_tool_list":        tools.List,
-		"mcp_tool_name":        tools.Names,
+		"query":               query,
+		"user_input":          ui,
+		"history_id_list":     []any{},
+		"missing_history":     nil,
+		"available_tool_list": availableToolList(tools),
+		"mcp_tool_list":       tools.List,
+		"mcp_tool_name":       tools.Names,
 		"render_context": map[string]any{
 			"variables":  string(varsJSON),
 			"references": map[string]any{},
 		},
-		"request_seq": 1,
-		"queue_id":    nil,
+		"request_seq":          1,
+		"queue_id":             nil,
 		"custom_agent_list":    []any{},
 		"custom_subagent_info": map[string]any{},
 		"extra_config": map[string]any{

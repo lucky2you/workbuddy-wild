@@ -977,9 +977,9 @@ func (d *AgentV3Decoder) pushCall(id, name string, args map[string]any, out *[]m
 		b = []byte("{}")
 	}
 	*out = append(*out, map[string]any{
-		"id":    id,
-		"type":  "function",
-		"name":  u.Name,
+		"id":        id,
+		"type":      "function",
+		"name":      u.Name,
 		"arguments": string(b),
 	})
 }

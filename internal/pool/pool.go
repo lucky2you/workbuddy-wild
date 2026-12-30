@@ -98,8 +98,11 @@ type Status struct {
 	Disabled bool      `json:"disabled"`
 	ErrCount int       `json:"err_count,omitempty"`
 	// RateHits 连续被上游限流（429 / 4011）的次数，成功一次即清零。
-	// 用于限流冷却的指数退避：60s → 2m → 4m …（见 CooldownRate）。
-	RateHits       int       `json:"rate_hits,omitempty"`
+	// 只作统计与「最近是否被限流」判断（见 RateHitDecay），不参与冷却时长计算。
+	RateHits int `json:"rate_hits,omitempty"`
+	// LastRateAt 最近一次被上游限流的时刻。超过 RateHitDecay 视为「早已恢复」，
+	// 不再因为历史的几次限流而长期排在候选之后。
+	LastRateAt     time.Time `json:"last_rate_at,omitempty"`
 	LastCheckinOK  bool      `json:"last_checkin_ok,omitempty"`
 	LastCheckinAt  time.Time `json:"last_checkin_at,omitempty"`
 	LastCheckinMsg string    `json:"last_checkin_msg,omitempty"`
@@ -115,13 +118,14 @@ type Status struct {
 }
 
 type entry struct {
-	a        *auth.Auth
-	credits  int64
-	disabled bool
-	reason   string
-	until    time.Time
-	errCount int
-	rateHits int // 连续限流次数（成功即清零），用于冷却指数退避
+	a          *auth.Auth
+	credits    int64
+	disabled   bool
+	reason     string
+	until      time.Time
+	errCount   int
+	rateHits   int       // 连续限流次数（成功即清零），仅作统计/近期判断
+	lastRateAt time.Time // 最近一次被上游限流的时刻
 
 	modelCool map[string]ModelCool // 模型名 → 该账号上的模型级冷却
 
@@ -155,6 +159,35 @@ func (e *entry) healthyFor(now time.Time, model string) bool {
 	return !ok || !now.Before(mc.Until)
 }
 
+// RateHitDecay 是「最近被上游限流过」的判定窗口。超过这个时长没有再次限流，
+// 就认为账号早已恢复，重新享受干净账号的优先权。
+const RateHitDecay = 10 * time.Minute
+
+// RateHitSticky 是「已确认长期被限流」的连击阈值：连续被限流这么多次仍没有一次
+// 成功，说明不是网关抖动而是该账号自身额度/频率已耗尽，此后一直排在干净账号之后
+// （直到成功一次自动清零），不再每 10 分钟回来撞一次 4011 把流式请求打断。
+const RateHitSticky = 5
+
+// recentlyLimited 表示该账号处于「被上游限流过、暂时不该再优先使用」的状态：
+// 要么还在 RateHitDecay 窗口内，要么连击已达 RateHitSticky。
+func (e *entry) recentlyLimited(now time.Time) bool {
+	return Status{RateHits: e.rateHits, LastRateAt: e.lastRateAt}.RecentlyLimited(now)
+}
+
+// RecentlyLimited 与 entry.recentlyLimited 同义，供 handler 做一致的优先判断。
+func (s Status) RecentlyLimited(now time.Time) bool {
+	if s.RateHits == 0 {
+		return false
+	}
+	if s.RateHits >= RateHitSticky {
+		return true // 连击过多：判定为长期限流，等成功一次再恢复优先权
+	}
+	if s.LastRateAt.IsZero() {
+		return false // 旧状态文件没有该字段：按已恢复处理
+	}
+	return now.Sub(s.LastRateAt) < RateHitDecay
+}
+
 // stateFile 持久化格式。
 type accountState struct {
 	Credits        int64     `json:"credits"`
@@ -162,6 +195,7 @@ type accountState struct {
 	Reason         string    `json:"reason,omitempty"`
 	Until          time.Time `json:"until,omitempty"`
 	RateHits       int       `json:"rate_hits,omitempty"`
+	LastRateAt     time.Time `json:"last_rate_at,omitempty"`
 	LastCheckinOK  bool      `json:"last_checkin_ok,omitempty"`
 	LastCheckinAt  time.Time `json:"last_checkin_at,omitempty"`
 	LastCheckinMsg string    `json:"last_checkin_msg,omitempty"`
@@ -294,14 +328,16 @@ func (p *Pool) healthyLocked(now time.Time, tried map[string]bool, model string)
 		}
 		out = append(out, e)
 	}
-	// 优先只用「最近没被上游限流过」的账号（rateHits == 0）：
+	// 优先只用「最近没被上游限流过」的账号：
 	// 被限流过的账号冷却到期后仍排在后面，只有在没有干净账号时才拿来试探。
-	// 否则每次退避到期都会先撞一次 4011，白白把冷却期拉长，
+	// 否则每轮冷却到期都会先撞一次 4011，白白把冷却期拉长，
 	// 客户端看到的就是「好账号明明在服务，却还在被限流账号上折腾」。
+	// 判据是 RateHitDecay 窗口内是否被限流过（不是永久标记），
+	// 所以账号真恢复后会自动重新拿回优先权。
 	if len(out) > 1 {
 		clean := make([]*entry, 0, len(out))
 		for _, e := range out {
-			if e.rateHits == 0 {
+			if !e.recentlyLimited(now) {
 				clean = append(clean, e)
 			}
 		}
@@ -310,6 +346,39 @@ func (p *Pool) healthyLocked(now time.Time, tried map[string]bool, model string)
 		}
 	}
 	return out
+}
+
+// TimeUntilHealthy 返回「距离最早一个账号解冻」的时长；0 表示已有可用账号，
+// 或者没有任何可恢复的账号（全部禁用）。用于「整池都在冷却」时短暂等待后重试，
+// 而不是立刻把请求打到别的平台或返回 503。
+func (p *Pool) TimeUntilHealthy(tried map[string]bool, model string) time.Duration {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := time.Now()
+	var best time.Duration
+	hasLive := false
+	for uid, e := range p.byUID {
+		if (tried != nil && tried[uid]) || e.disabled {
+			continue
+		}
+		hasLive = true
+		if mc, ok := e.modelCool[model]; ok && now.Before(mc.Until) {
+			if d := mc.Until.Sub(now); best == 0 || d < best {
+				best = d
+			}
+			continue
+		}
+		if e.until.IsZero() || !now.Before(e.until) {
+			return 0 // 已有可用账号
+		}
+		if d := e.until.Sub(now); best == 0 || d < best {
+			best = d
+		}
+	}
+	if !hasLive {
+		return 0
+	}
+	return best
 }
 
 // pickCreditsLocked 优先积分：剩余积分最多者；同分时取 UID 较小者（稳定）。
@@ -421,20 +490,21 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 	p.saveLocked()
 }
 
-// CooldownRate 以指数退避方式冷却账号：第 1 次 base，第 2 次 2×base，依次翻倍，
-// 最长 max（max < base 时按 base 处理）。返回本次实际冷却时长。
+// CooldownRate 以**固定时长**冷却被上游限流的账号，并记下最近限流时刻。
 //
 // 用于上游限流类错误（TraeWork 4011 / WorkBuddy 429）：这类状态在账号侧是
-// **整号**生效 —— 同账号换任何模型都一样被拒，实测静默数分钟仍不放开。
-// 固定 60s 冷却会让账号每隔一分钟被重新打一遍，客户端重试一多就永远卡在
-// 限流里；退避 + 成功即清零（NoteSuccess）既避免反复折腾，又能在上游恢复后
-// 自动把账号接回来。
-func (p *Pool) CooldownRate(uid string, base, max time.Duration, reason string) time.Duration {
-	if base <= 0 {
-		base = time.Minute
-	}
-	if max < base {
-		max = base
+// **整号**生效 —— 同账号换任何模型都一样被拒。实测 4011 有两种形态：
+//   - 账号自身的额度/频率上限（长期，只有该号被拒）；
+//   - 网关级瞬时限流（几秒内**所有账号同时** 4011，1~3 分钟后自行恢复）。
+//
+// 后一种情况下若按次数做指数退避（60s → 2m → 4m → 5m），一次网关抖动就会把
+// 整个池子按 5 分钟级别冻住，上游明明 1 分钟就恢复了、我们这边还要再黑 4 分钟，
+// 客户端看到的就是「一直限流」。所以这里**不做指数退避**，统一用短冷却
+// （默认 30s），配合请求侧「短暂等待+重试」在网关恢复后立刻接回来；
+// rateHits / lastRateAt 只用于统计与「最近是否被限流」的排序判断。
+func (p *Pool) CooldownRate(uid string, d time.Duration, reason string) time.Duration {
+	if d <= 0 {
+		d = 30 * time.Second
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -442,15 +512,10 @@ func (p *Pool) CooldownRate(uid string, base, max time.Duration, reason string) 
 	if !ok {
 		return 0
 	}
+	now := time.Now()
 	e.rateHits++
-	d := base
-	for i := 1; i < e.rateHits && d < max; i++ {
-		d *= 2
-	}
-	if d > max {
-		d = max
-	}
-	e.until = time.Now().Add(d)
+	e.lastRateAt = now
+	e.until = now.Add(d)
 	e.reason = reason
 	e.errCount = 0
 	p.saveLocked()
@@ -645,6 +710,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Disabled:        e.disabled,
 		ErrCount:        e.errCount,
 		RateHits:        e.rateHits,
+		LastRateAt:      e.lastRateAt,
 		LastCheckinOK:   e.lastCheckinOK,
 		LastCheckinAt:   e.lastCheckinAt,
 		LastCheckinMsg:  e.lastCheckinMsg,
@@ -675,6 +741,7 @@ func (p *Pool) load() {
 			reason:         s.Reason,
 			until:          s.Until,
 			rateHits:       s.RateHits,
+			lastRateAt:     s.LastRateAt,
 			lastCheckinOK:  s.LastCheckinOK,
 			lastCheckinAt:  s.LastCheckinAt,
 			lastCheckinMsg: s.LastCheckinMsg,
@@ -710,6 +777,7 @@ func (p *Pool) saveLocked() {
 			Reason:         e.reason,
 			Until:          e.until,
 			RateHits:       e.rateHits,
+			LastRateAt:     e.lastRateAt,
 			LastCheckinOK:  e.lastCheckinOK,
 			LastCheckinAt:  e.lastCheckinAt,
 			LastCheckinMsg: e.lastCheckinMsg,

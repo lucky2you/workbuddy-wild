@@ -107,6 +107,22 @@ func TestSOLOStreamErrorKindMapping(t *testing.T) {
 	}
 }
 
+// TestSOLOStreamErrorNotAccountNames：agent 侧业务失败与账号无关，必须归 ErrNotAccount
+// （不冷却、不计错），否则累计 3 次就把好账号冷却 10 分钟 —— 实测 1642/2380 因这类
+// 错误被冻住，客户端看到的就是「无缘无故被限流」。
+func TestSOLOStreamErrorNotAccountNames(t *testing.T) {
+	for _, name := range []string{"turn_unfinished", "trae_task_unavailable"} {
+		se := &SOLOStreamError{CodeName: name, Msg: "x"}
+		if got := se.Kind(); got != provider.ErrNotAccount {
+			t.Fatalf("code=%s 分类=%v，期望 %v", name, got, provider.ErrNotAccount)
+		}
+	}
+	// 其他具名错误仍按账号问题处理（保守）。
+	if got := (&SOLOStreamError{CodeName: "unknown_thing", Msg: "x"}).Kind(); got != provider.ErrClient {
+		t.Fatalf("未知具名错误应保守按 ErrClient，实际 %v", got)
+	}
+}
+
 func newChatTestClient(handler http.HandlerFunc) (*Client, *httptest.Server) {
 	srv := httptest.NewServer(handler)
 	c := New()

@@ -291,37 +291,64 @@ func TestNoteSuccessResetsCounter(t *testing.T) {
 	}
 }
 
-// TestCooldownRateBackoffEscalates：限流冷却必须指数退避，否则被上游限流的账号
-// 会每分钟被重新打一遍（实测 TraeWork 4011 静默 2 分钟仍不解封，固定 60s 冷却
-// 只会让它一直撞限流）；成功一次即回到最短冷却。
-func TestCooldownRateBackoffEscalates(t *testing.T) {
+// TestCooldownRateFixedNoEscalation：限流冷却必须是**固定短时长**，不做指数退避。
+// 4011 存在网关级瞬时形态：几秒内所有账号一起被拒、1~3 分钟自行恢复；若按次数
+// 退避到 5~30 分钟，上游早已恢复而池子还被冻着，客户端看到的就是「一直限流」。
+// rateHits / lastRateAt 只用于统计与「最近是否被限流」的排序判断。
+func TestCooldownRateFixedNoEscalation(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{UID: "u1"})
-	base, max := 60*time.Second, 10*time.Minute
-	want := []time.Duration{
-		60 * time.Second,
-		120 * time.Second,
-		240 * time.Second,
-		480 * time.Second,
-		600 * time.Second, // 触顶
-		600 * time.Second, // 保持上限
-	}
-	for i, w := range want {
-		if got := p.CooldownRate("u1", base, max, "上游限流(4011)"); got != w {
-			t.Fatalf("第 %d 次限流冷却=%s, 期望 %s", i+1, got, w)
+	d := 30 * time.Second
+	for i := 0; i < 5; i++ {
+		if got := p.CooldownRate("u1", d, "上游限流(4011)"); got != d {
+			t.Fatalf("第 %d 次限流冷却=%s, 应固定为 %s", i+1, got, d)
 		}
 	}
-	if st, _ := p.Status("u1"); !st.Cooling || st.Reason != "上游限流(4011)" || st.RateHits != len(want) {
+	st, _ := p.Status("u1")
+	if !st.Cooling || st.Reason != "上游限流(4011)" || st.RateHits != 5 {
 		t.Fatalf("status=%+v", st)
 	}
-	p.NoteSuccess("u1")
-	if got := p.CooldownRate("u1", base, max, "上游限流(4011)"); got != base {
-		t.Fatalf("成功一次后退避应归零，实际 %s", got)
+	if st.LastRateAt.IsZero() {
+		t.Fatal("last_rate_at 应被记录")
 	}
-	// 显式冷却（额度不足 / 重登）同样重置退避计数。
+	if !st.RecentlyLimited(time.Now()) {
+		t.Fatal("刚被限流应判定为 recently limited")
+	}
+	// 成功一次 → 计数清零，重新算干净账号。
+	p.NoteSuccess("u1")
+	if st, _ := p.Status("u1"); st.RateHits != 0 || st.RecentlyLimited(time.Now()) {
+		t.Fatalf("成功后应视为干净账号，实际 %+v", st)
+	}
+	// 显式冷却（额度不足 / 重登）同样重置限流计数。
+	p.CooldownRate("u1", d, "上游限流(4011)")
 	p.Cooldown("u1", CoolHard, time.Hour, "余额/权益不足")
-	if got := p.CooldownRate("u1", base, max, "上游限流(4011)"); got != base {
-		t.Fatalf("显式冷却后应重置退避，实际 %s", got)
+	if st, _ := p.Status("u1"); st.RateHits != 0 {
+		t.Fatalf("显式冷却后应重置限流计数，实际 %+v", st)
+	}
+}
+
+// TestRateHitDecayReleasesCleanPriority：限流记录只压制 RateHitDecay 窗口，
+// 超过窗口无新限流即视为恢复，不该永久把账号排在候选之后。
+func TestRateHitDecayReleasesCleanPriority(t *testing.T) {
+	st := Status{RateHits: 3, LastRateAt: time.Now().Add(-RateHitDecay - time.Minute)}
+	if st.RecentlyLimited(time.Now()) {
+		t.Fatal("超出衰减窗口后不应再判定为 recently limited")
+	}
+	st.LastRateAt = time.Now()
+	if !st.RecentlyLimited(time.Now()) {
+		t.Fatal("窗口内应判定为 recently limited")
+	}
+	if (Status{RateHits: 0}).RecentlyLimited(time.Now()) {
+		t.Fatal("rateHits=0 不应判定为 recently limited")
+	}
+	// 连击达阈值：即便很久没再限流，也一直排在干净账号之后（直到成功一次清零）。
+	st = Status{RateHits: RateHitSticky, LastRateAt: time.Now().Add(-24 * time.Hour)}
+	if !st.RecentlyLimited(time.Now()) {
+		t.Fatalf("连击达 %d 应判定为长期限流", RateHitSticky)
+	}
+	// 旧状态文件没有 last_rate_at：少量连击按已恢复处理，避免历史脏数据压着账号。
+	if (Status{RateHits: 2}).RecentlyLimited(time.Now()) {
+		t.Fatal("无 last_rate_at 的少量连击应按已恢复处理")
 	}
 }
 
@@ -333,7 +360,7 @@ func TestPickPrefersCleanAccountOverRateLimited(t *testing.T) {
 	p.Add(&auth.Auth{UID: "u2"})
 	p.SetCredits("u1", 1000)
 	p.SetCredits("u2", 100)
-	p.CooldownRate("u1", 5*time.Millisecond, time.Minute, "上游限流(4011)")
+	p.CooldownRate("u1", 5*time.Millisecond, "上游限流(4011)")
 	time.Sleep(20 * time.Millisecond) // 冷却到期
 	if got := p.Pick(); got == nil || got.UID != "u2" {
 		t.Fatalf("pick=%+v want u2（u1 被限流过，应排后面）", got)

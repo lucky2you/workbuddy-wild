@@ -1305,6 +1305,49 @@ func TestMidStreamRateLimitCoolsAccount(t *testing.T) {
 	}
 }
 
+// TestNotAccountErrorDoesNotCoolAccount：turn_unfinished / trae_task_unavailable 这类
+// agent 侧失败与账号无关，绝不能累计 errCount（否则 3 次就把好账号冷却 10 分钟，
+// 实测 1642/2380 就是这么被冻住的）。期望：不冷却、不计错，换号重试成功。
+func TestNotAccountErrorDoesNotCoolAccount(t *testing.T) {
+	calls := &traeAcctCalls{}
+	// 上游把 agent 侧失败作为错误返回（status>=400 + 原始正文），
+	// traework.Classify 必须把它识别成 not_account 而不是 client。
+	tr := traeMultiAccountHost(t, testTraeTwoModels, calls, func(acct, m string, w http.ResponseWriter) {
+		if acct == "tu1" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":"turn_unfinished","message":"Trae's agent task ended its turn unfinished, with nothing said"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(testTraeOKBody))
+	})
+	h, p := traeMultiAccountHandler(t, tr, 2)
+	p.SetCredits("tu1", 1000)
+	p.SetCredits("tu2", 500)
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("应换号成功，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("这是请求侧错误，不该等待/退避，实际耗时 %s", d)
+	}
+	for _, uid := range []string{"tu1", "tu2"} {
+		st, _ := p.Status(uid)
+		if st.Cooling || st.ErrCount != 0 {
+			t.Fatalf("%s 不应被冷却/计错，实际 %+v", uid, st)
+		}
+	}
+	if got := calls.get("tu1", ""); got != 1 {
+		t.Fatalf("tu1 只应被打 1 次，实际 %d", got)
+	}
+}
+
 // TestRateLimitedAccountDeprioritized：被上游限流的账号冷却到期后不能立刻又被选中。
 // 否则每轮退避到期都先撞一次 4011（实测被限流账号恰好也是积分最多、优先策略最先
 // 选中的那些），冷却被一次次拉长，客户端看到的就是「一直在被限流」。
@@ -1330,7 +1373,7 @@ func TestRateLimitedAccountDeprioritized(t *testing.T) {
 			Kind: provider.TraeWork, Pool: p, Upstream: tr, StaticModels: TraeWorkStaticModels(),
 		}},
 		MaxRotate:    2,
-		SoftCooldown: 20 * time.Millisecond, // 让 tu1 的冷却很快到期，模拟"退避到期"
+		RateCooldown: 20 * time.Millisecond, // 让 tu1 的冷却很快到期，模拟"冷却期满"
 	})
 	p.SetCredits("tu1", 1000) // 积分最多 → 优先策略会先选它（正是问题所在）
 	p.SetCredits("tu2", 500)
@@ -1363,6 +1406,153 @@ func TestRateLimitedAccountDeprioritized(t *testing.T) {
 	}
 	if got := calls.get("tu2", ""); got != 2 {
 		t.Fatalf("tu2 应服务两次请求，实际 %d 次", got)
+	}
+}
+
+// TestWaitForSoonestRecoveryInsteadOfFailing：整池都在冷却时，如果最近的一个账号
+// 很快就能解冻，请求应该"等一会儿再试"，而不是立刻失败/换平台。网关级瞬时 4011
+// 通常 1~3 分钟恢复，等待重试的成功率远高于立刻返回 503（后者会诱发客户端重试风暴，
+// 反而把账号一直按在限流里）。
+func TestWaitForSoonestRecoveryInsteadOfFailing(t *testing.T) {
+	calls := &traeAcctCalls{}
+	tr := traeMultiAccountHost(t, testTraeTwoModels, calls, func(acct, m string, w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(testTraeOKBody))
+	})
+	p := testPoolWith(&auth.Auth{UID: "tu1", AccessToken: "tat-tu1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{
+		Runtimes: map[provider.Kind]*Runtime{provider.TraeWork: {
+			Kind: provider.TraeWork, Pool: p, Upstream: tr, StaticModels: TraeWorkStaticModels(),
+		}},
+		MaxRotate:     1,
+		RateCooldown:  300 * time.Millisecond,
+		NoHealthyWait: 3 * time.Second,
+	})
+	// 模拟刚被上游限流：账号在 300ms 内不可用，且仍算"最近被限流"。
+	p.CooldownRate("tu1", 300*time.Millisecond, "上游限流(4011)")
+
+	send := func() (*httptest.ResponseRecorder, time.Duration) {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		start := time.Now()
+		h.ServeHTTP(rec, req)
+		return rec, time.Since(start)
+	}
+
+	rec, elapsed := send()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("应等待解冻后成功，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if elapsed < 250*time.Millisecond {
+		t.Fatalf("应在冷却期内等待约 300ms，实际只用了 %s", elapsed)
+	}
+	if got := calls.get("tu1", ""); got != 1 {
+		t.Fatalf("等待后只应成功调用 1 次，实际 %d 次", got)
+	}
+	// 账号已恢复：紧随其后的请求不该再等。
+	rec, elapsed = send()
+	if rec.Code != http.StatusOK || elapsed > 250*time.Millisecond {
+		t.Fatalf("恢复后应立即成功，code=%d elapsed=%s", rec.Code, elapsed)
+	}
+}
+
+// TestNoWaitWhenAnotherPlatformCanServe：别的平台还能立刻服务时，绝不能因为
+// 当前平台整池冷却就白等。实测（2026-12-30）：WorkBuddy 四个账号额度用尽冷却 5 分钟，
+// 每条 auto 请求都在 workbuddy 平台空等 ~30s 才轮到 traework，50 次请求耗费 313s。
+func TestNoWaitWhenAnotherPlatformCanServe(t *testing.T) {
+	// workbuddy 侧：0.1 倍率（比 trae 的 0.2 便宜）→ auto-nofree 会先尝试它。
+	wbBody := `{"code":0,"data":{"models":[
+		{"id":"wb-cheap","maxInputTokens":131072,"credits":"x0.10 credits"}
+	],"agents":[{"name":"cli","models":["wb-cheap"]}]}}`
+	var gotWB string
+	wbUp := autoModelsTestUp(t, wbBody, &gotWB)
+	var trCalls int
+	trHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, traework.EpModels) {
+			_, _ = w.Write([]byte(testTraeTwoModels))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, traework.EpChat) || strings.HasSuffix(r.URL.Path, traework.EpAgentV3Task) {
+			trCalls++
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(testTraeOKBody))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer trHost.Close()
+	trup := traework.New()
+	trup.HTTP = trHost.Client()
+	trup.AgentHost = trHost.URL
+
+	wbPool := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	wbPool.SetCredits("u1", 100)
+	// 模拟 WorkBuddy 额度用尽：冷 30s（在 NoHealthyWait 之内，若判断错误就会等满）。
+	wbPool.Cooldown("u1", pool.CoolSoft, 30*time.Second, "429 rate limit")
+	trPool := testPoolWith(&auth.Auth{UID: "tu1", AccessToken: "tat-tu1", ExpiresAt: 9999999999})
+	trPool.SetCredits("tu1", 100)
+
+	h := NewHandler(Config{
+		Runtimes: map[provider.Kind]*Runtime{
+			provider.WorkBuddy: {Kind: provider.WorkBuddy, Pool: wbPool, Upstream: wbUp, StaticModels: WorkBuddyStaticModels()},
+			provider.TraeWork:  {Kind: provider.TraeWork, Pool: trPool, Upstream: trup, StaticModels: TraeWorkStaticModels()},
+		},
+		MaxRotate:     1,
+		NoHealthyWait: 5 * time.Second,
+	})
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	h.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("别的平台可用时不应空等，实际耗时 %s", elapsed)
+	}
+	if gotWB != "" {
+		t.Fatalf("workbuddy 已全冷却，不该打到它；实际 upstream model=%q", gotWB)
+	}
+	if trCalls != 1 {
+		t.Fatalf("应由 traework 服务，实际上游调用 %d 次", trCalls)
+	}
+}
+
+// TestApplySoftRateCooldownByKind：限流冷却时长要按错误性质区分 ——
+//   - TraeWork 4011（可能是瞬时网关限流）：短冷 30s，1~3 分钟恢复后立刻接回来；
+//   - WorkBuddy 14018「额度已用尽」：额度耗尽，短冷却只会每 30s 白打一遍，
+//     用较长的 ErrCooldown（10m）。
+func TestApplySoftRateCooldownByKind(t *testing.T) {
+	cases := []struct {
+		name   string
+		msg    string
+		reason string
+		min    time.Duration
+	}{
+		{"4011", `{"code":4011,"message":"access_rejected [U002]"}`, "上游限流(4011)", 30 * time.Second},
+		{"solo-4011", `solo error code=4011 msg=requests have exceeded the rate limit`, "上游限流(4011)", 30 * time.Second},
+		{"quota", `{"error":{"data":{"code":14018,"msg":"额度已用尽，请访问以下链接，购买加量包以获取更多额度"}}}`, "额度已用尽", 10 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999})
+			rt := &Runtime{Kind: provider.WorkBuddy, Pool: p}
+			h := NewHandler(Config{Pool: p, Upstream: upstream.New()})
+			h.applySoftRate(rt, "u1", "m", tc.msg)
+			st, _ := p.Status("u1")
+			if !st.Cooling || st.Reason != tc.reason {
+				t.Fatalf("status=%+v want reason=%q", st, tc.reason)
+			}
+			if d := time.Until(st.Until); d < tc.min-time.Second || d > tc.min+2*time.Second {
+				t.Fatalf("冷却时长≈%s，期望≈%s", d.Round(time.Second), tc.min)
+			}
+		})
 	}
 }
 

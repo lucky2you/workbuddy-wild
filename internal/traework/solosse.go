@@ -91,6 +91,21 @@ func (e *SOLOStreamError) Kind() provider.ErrKind {
 	if k := Classify(http.StatusBadRequest, e.Msg); k == provider.ErrBadModel {
 		return provider.ErrBadModel
 	}
+	// ★ 与账号无关的 agent 侧业务错误（实测 TraeWork agent-v3）：
+	//
+	//	solo error code=turn_unfinished msg=Trae's agent task ended its turn unfinished, with nothing said
+	//	solo error code=trae_task_unavailable msg=Trae's agent task called its own Task (sub-agent) tool,
+	//	                                           and this client has no sub-agent tool to answer it
+	//
+	// 这两种都不是账号/额度问题：前者是 agent 这一回合没产出内容（换号重试可能就好了），
+	// 后者是 agent 想调用子 agent 工具、而本代理只做纯补全、没有工具回路。
+	// 之前都落到 ErrClient → handler 里 NoteError 累计 3 次就把**好账号**冷却 10 分钟
+	// （实测 1642/2380 因 13 次这类错误被冻到 18:06，看起来就是「无缘无故被限流」）。
+	// 归为 ErrNotAccount：不冷却、不计错，非流式路径继续换号重试。
+	switch e.CodeName {
+	case "turn_unfinished", "trae_task_unavailable":
+		return provider.ErrNotAccount
+	}
 	return provider.ErrClient
 }
 

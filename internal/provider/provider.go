@@ -30,6 +30,7 @@ const (
 	ErrSessionDead                // 登录态失效 → 禁用
 	ErrNotFound                   // 404 上游偶发 → 短冷却不累计 errCount
 	ErrBadModel                   // 请求方参数错误（模型 ID 不存在 / 参数非法）→ 与账号无关，不冷却、不轮换
+	ErrNotAccount                 // 与账号无关的请求侧失败（如 agent 回合未产出 content）→ 不冷却、不计错，可换号重试
 	ErrServer                     // 5xx 上游故障
 	ErrClient                     // 其他 4xx / 业务错误
 	ErrUnknown                    // 已确认是错误但类别待定 → 交由调用方按 body 细分
@@ -47,6 +48,8 @@ func (k ErrKind) String() string {
 		return "not_found"
 	case ErrBadModel:
 		return "bad_model"
+	case ErrNotAccount:
+		return "not_account"
 	case ErrServer:
 		return "server"
 	case ErrClient:
