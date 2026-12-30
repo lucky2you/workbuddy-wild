@@ -142,9 +142,11 @@ function renderAccounts() {
       </div>
       <div class="acct-row2">
         <span class="acct-status ${status.cls}">${esc(status.txt)}</span>
-        <button class="icon-checkin" data-action="checkin" data-uid="${esc(a.uid)}" title="单独签到此账号">
+        ${a.disabled
+          ? `<button class="btn small relogin" data-action="relogin" data-uid="${esc(a.uid)}" title="重新登录此账号">重新登录</button>`
+          : `<button class="icon-checkin" data-action="checkin" data-uid="${esc(a.uid)}" title="单独签到此账号">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
-        </button>
+        </button>`}
         <button class="icon-del" data-action="remove" data-uid="${esc(a.uid)}" title="删除账号">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
         </button>
@@ -487,6 +489,11 @@ function bind() {
     if (!btn) return;
     const uid = btn.dataset.uid;
     const action = btn.dataset.action;
+    if (action === "relogin") {
+      const acct = state && state.accounts ? state.accounts.find((x) => x.uid === uid) : null;
+      startLogin((acct && acct.group) || "workbuddy");
+      return;
+    }
     if (action === "checkin") {
       checkinOne(uid, btn);
       return;

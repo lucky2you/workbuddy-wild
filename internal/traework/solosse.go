@@ -24,8 +24,8 @@
 package traework
 
 import (
-	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -44,17 +44,22 @@ type SOLOEvent struct {
 	Usage        map[string]any  // token_usage
 	FinishReason string          // done
 	ErrorCode    int64           // error
+	ErrorCodeStr string          // error (non-numeric code, e.g. trae_task_unavailable)
 	ErrorMessage string          // error
 }
 
 // SOLOStreamError 上游 SSE 流内的业务错误（event:error）。非流式聚合时返回，
 // 调用方可据此分类冷却账号并轮转。
 type SOLOStreamError struct {
-	Code int64
-	Msg  string
+	Code     int64
+	CodeName string
+	Msg      string
 }
 
 func (e *SOLOStreamError) Error() string {
+	if e.Code == 0 && e.CodeName != "" {
+		return fmt.Sprintf("solo error code=%s msg=%s", e.CodeName, e.Msg)
+	}
 	return fmt.Sprintf("solo error code=%d msg=%s", e.Code, e.Msg)
 }
 
@@ -71,10 +76,16 @@ func (e *SOLOStreamError) Error() string {
 //	其余                                    上游故障/未知     → ErrClient
 func (e *SOLOStreamError) Kind() provider.ErrKind {
 	switch e.Code {
+	case 4011:
+		return provider.ErrSoftRate
 	case 1005:
 		return provider.ErrHardCredit
 	case 1001, 4001, 400:
 		return provider.ErrBadModel
+	}
+	if strings.Contains(strings.ToLower(e.Msg), "exceeded the rate limit") ||
+		strings.Contains(strings.ToLower(e.Msg), "access_rejected [u002]") {
+		return provider.ErrSoftRate
 	}
 	// 消息里明确指向参数/模型问题的也算请求方错误。
 	if k := Classify(http.StatusBadRequest, e.Msg); k == provider.ErrBadModel {
@@ -160,7 +171,13 @@ func scanLine(st *sseState, line string) *SOLOEvent {
 // Aggregate 读取完整 SOLO SSE，聚合 response + reasoning + tool_calls + usage，
 // 产出单个 OpenAI chat.completion（非流式）。
 func Aggregate(r io.Reader) (map[string]any, error) {
-	br := bufio.NewReaderSize(r, 64*1024)
+	src, err := openSOLOEventSource(r)
+	if err != nil {
+		return nil, err
+	}
+	if src.closer != nil {
+		defer src.Close()
+	}
 	var (
 		id           string
 		content      strings.Builder
@@ -170,39 +187,44 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		toolCalls    = map[int]map[string]any{}
 		toolOrder    []int
 		upstreamErr  error
+		terminalErr  error
 	)
-	st := &sseState{}
 	for {
-		line, err := br.ReadString('\n')
-		if err != nil && err != io.EOF {
+		ev, err := src.Next()
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			if isAgentV3TerminalErr(err) {
+				if upstreamErr == nil {
+					terminalErr = err
+				}
+				break
+			}
 			return nil, err
 		}
-		if ev := scanLine(st, strings.TrimRight(line, "\r\n")); ev != nil {
-			switch ev.Event {
-			case "metadata":
-				if id == "" && ev.Usage != nil {
-					// metadata 无 id 可用，保留为空，末尾补 chatcmpl。
-				}
-			case "output":
-				content.WriteString(ev.Response)
-				reasoning.WriteString(ev.Reasoning)
-				mergeToolCallJSON(toolCalls, &toolOrder, ev.ToolCalls)
-			case "token_usage":
-				usage = ev.Usage
-			case "done":
-				if ev.FinishReason != "" {
-					finishReason = ev.FinishReason
-				}
-			case "error":
-				upstreamErr = &SOLOStreamError{Code: ev.ErrorCode, Msg: ev.ErrorMessage}
+		switch ev.Event {
+		case "metadata":
+			_ = ev
+		case "output":
+			content.WriteString(ev.Response)
+			reasoning.WriteString(ev.Reasoning)
+			mergeToolCallJSON(toolCalls, &toolOrder, ev.ToolCalls)
+		case "token_usage":
+			usage = ev.Usage
+		case "done":
+			if ev.FinishReason != "" {
+				finishReason = ev.FinishReason
 			}
-		}
-		if err == io.EOF {
-			break
+		case "error":
+			upstreamErr = &SOLOStreamError{Code: ev.ErrorCode, CodeName: ev.ErrorCodeStr, Msg: ev.ErrorMessage}
 		}
 	}
 	if upstreamErr != nil {
 		return nil, upstreamErr
+	}
+	if terminalErr != nil {
+		return nil, terminalErr
 	}
 	if id == "" {
 		id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
@@ -342,11 +364,16 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 	h.Set("X-Accel-Buffering", "no")
 	fl, _ := w.(http.Flusher)
 
-	br := bufio.NewReaderSize(r, 64*1024)
+	src, serr := openSOLOEventSource(r)
+	if serr != nil {
+		return serr
+	}
+	if src.closer != nil {
+		defer src.Close()
+	}
 	id := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 	var pendingUsage map[string]any
 	sawDone := false
-	st := &sseState{}
 	writeChunk := func(delta map[string]any, finish string) error {
 		chunk := map[string]any{
 			"id":      id,
@@ -386,89 +413,89 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 		}
 		return nil
 	}
-
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil && err != io.EOF {
+	emitEventError := func(se *SOLOStreamError) error {
+		if onErr != nil {
+			onErr(se)
+		}
+		if err := writeErrorEvent(w, se); err != nil {
 			return err
 		}
-		if ev := scanLine(st, strings.TrimRight(line, "\r\n")); ev != nil {
-			switch ev.Event {
-			case "output":
-				delta := map[string]any{}
-				if ev.Response != "" {
-					delta["content"] = ev.Response
-				}
-				if ev.Reasoning != "" {
-					delta["reasoning_content"] = ev.Reasoning
-				}
-				if len(ev.ToolCalls) > 0 && string(ev.ToolCalls) != "null" {
-					var tc []map[string]any
-					if err := json.Unmarshal(ev.ToolCalls, &tc); err == nil {
-						// SOLO 上游 tool_call 条目用 `function_call` 字段 → 转成 OpenAI 的 `function`
-						for _, call := range tc {
-							if fc, ok := call["function_call"].(map[string]any); ok {
-								call["function"] = fc
-								delete(call, "function_call")
-							}
-							// 清理 SOLO 专属字段,只保留标准 OpenAI function 结构(name/arguments)
-							if fn, ok := call["function"].(map[string]any); ok {
-								delete(fn, "namespace")
-								delete(fn, "partial_arguments")
-							}
-						}
-						delta["tool_calls"] = tc
-					}
-				}
-				if len(delta) > 0 {
-					if err := writeChunk(delta, ""); err != nil {
-						return err
-					}
-				}
-			case "token_usage":
-				pendingUsage = ev.Usage
-			case "done":
-				if err := writeChunk(map[string]any{}, ev.FinishReason); err != nil {
-					return err
-				}
-				if err := writeDONE(); err != nil {
-					return err
-				}
-				sawDone = true
-			case "error":
-				// 上游 SOLO 业务错误（1005 权益不足 / 1001 模型不可用 / 4001 参数非法）。
-				//
-				// ★ 修正（2026-10-02）：**不能**把错误伪装成正常的 delta.content。
-				// 旧实现以 delta.content + finish_reason:"stop" 返回，
-				// 客户端会把它渲染成一段"模型的回答"，用户看到像答了、实则是报错，
-				// 且 finish_reason 为 stop 会掩盖失败（与"答完了"无法区分）。
-				//
-				// 现在改为 OpenAI 标准的**流内错误事件**：
-				//
-				//	event: error
-				//	data: {"error":{"message":"...","type":"...","code":"..."}}
-				//
-				// 同时仍回调 onErr（供上层冷却账号 / 记录日志），并写 [DONE] 收尾，
-				// 保证客户端不会因缺少终止事件而挂起。
-				se := &SOLOStreamError{Code: ev.ErrorCode, Msg: ev.ErrorMessage}
-				if onErr != nil {
-					onErr(se)
-				}
-				if err := writeErrorEvent(w, se); err != nil {
-					return err
-				}
-				if err := writeDONE(); err != nil {
-					return err
-				}
-				sawDone = true
-			}
+		if err := writeDONE(); err != nil {
+			return err
 		}
-		if err == io.EOF {
-			break
+		sawDone = true
+		return nil
+	}
+
+	for {
+		ev, err := src.Next()
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			if isAgentV3TerminalErr(err) {
+				if sawDone {
+					break
+				}
+				se := &SOLOStreamError{CodeName: "empty_stream", Msg: err.Error()}
+				if errors.Is(err, ErrAgentV3Truncated) {
+					se.CodeName = "turn_cut_early"
+				}
+				if eerr := emitEventError(se); eerr != nil {
+					return eerr
+				}
+				break
+			}
+			return err
+		}
+		switch ev.Event {
+		case "output":
+			delta := map[string]any{}
+			if ev.Response != "" {
+				delta["content"] = ev.Response
+			}
+			if ev.Reasoning != "" {
+				delta["reasoning_content"] = ev.Reasoning
+			}
+			if len(ev.ToolCalls) > 0 && string(ev.ToolCalls) != "null" {
+				var tc []map[string]any
+				if err := json.Unmarshal(ev.ToolCalls, &tc); err == nil {
+					for _, call := range tc {
+						if fc, ok := call["function_call"].(map[string]any); ok {
+							call["function"] = fc
+							delete(call, "function_call")
+						}
+						if fn, ok := call["function"].(map[string]any); ok {
+							delete(fn, "namespace")
+							delete(fn, "partial_arguments")
+						}
+					}
+					delta["tool_calls"] = tc
+				}
+			}
+			if len(delta) > 0 {
+				if err := writeChunk(delta, ""); err != nil {
+					return err
+				}
+			}
+		case "token_usage":
+			pendingUsage = ev.Usage
+		case "done":
+			if err := writeChunk(map[string]any{}, ev.FinishReason); err != nil {
+				return err
+			}
+			if err := writeDONE(); err != nil {
+				return err
+			}
+			sawDone = true
+		case "error":
+			se := &SOLOStreamError{Code: ev.ErrorCode, CodeName: ev.ErrorCodeStr, Msg: ev.ErrorMessage}
+			if err := emitEventError(se); err != nil {
+				return err
+			}
 		}
 	}
 	if !sawDone {
-		// 幂等兜底：上游中断（无 done）仍写 [DONE]。
 		return writeDONE()
 	}
 	return nil
@@ -489,13 +516,21 @@ func jsonEscape(s string) string {
 func writeErrorEvent(w http.ResponseWriter, se *SOLOStreamError) error {
 	msg := se.Error()
 	if strings.TrimSpace(se.Msg) == "" {
-		msg = fmt.Sprintf("upstream error code=%d (no message)", se.Code)
+		if se.CodeName != "" {
+			msg = fmt.Sprintf("upstream error %s (no message)", se.CodeName)
+		} else {
+			msg = fmt.Sprintf("upstream error code=%d (no message)", se.Code)
+		}
+	}
+	codeStr := se.CodeName
+	if codeStr == "" {
+		codeStr = fmt.Sprintf("%d", se.Code)
 	}
 	payload := map[string]any{
 		"error": map[string]any{
 			"message": msg,
 			"type":    se.Kind().String(),
-			"code":    fmt.Sprintf("%d", se.Code),
+			"code":    codeStr,
 		},
 	}
 	raw, _ := json.Marshal(payload)

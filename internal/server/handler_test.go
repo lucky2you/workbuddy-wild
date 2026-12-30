@@ -20,6 +20,25 @@ const sseOK = "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\"
 	"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1753600000,\"model\":\"glm-5.2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n" +
 	"data: [DONE]\n\n"
 
+// traeTestChatRequestModel 解出 traework 聊天请求的 model（兼容旧明文 / 新 agent-v3 加密体）。
+func traeTestChatRequestModel(r *http.Request) string {
+	b, _ := io.ReadAll(r.Body)
+	var obj map[string]any
+	if strings.HasSuffix(r.URL.Path, traework.EpAgentV3Task) {
+		plain, err := traework.UnsealAgentV3(string(b), r.Header.Get("X-Request-Pin"), r.Header.Get("X-Requested-At"))
+		if err == nil {
+			_ = json.Unmarshal(plain, &obj)
+		}
+	} else {
+		_ = json.Unmarshal(b, &obj)
+	}
+	m, _ := obj["model"].(string)
+	if m == "" {
+		m, _ = obj["model_name"].(string)
+	}
+	return m
+}
+
 // newFakeUpstream 返回一个 ChatStream 走 fake 的 upstream.Client。
 // fake 依据 Authorization 头决定行为。
 func newFakeUpstream(t *testing.T, behavior func(auth string) (status int, body string, isStream bool)) *upstream.Client {
@@ -728,11 +747,8 @@ func TestAutoNofreePicksCheapestPaidAcrossPlatforms(t *testing.T) {
 		]}`))
 			return
 		}
-		if strings.HasSuffix(r.URL.Path, traework.EpChat) {
-			var obj map[string]any
-			b, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(b, &obj)
-			gotModel, _ = obj["model"].(string)
+		if strings.HasSuffix(r.URL.Path, traework.EpChat) || strings.HasSuffix(r.URL.Path, traework.EpAgentV3Task) {
+			gotModel = traeTestChatRequestModel(r)
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"index\":0}],\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n"))
@@ -847,12 +863,9 @@ func TestAutoNofreeFailoverAcrossPlatforms(t *testing.T) {
 		]}`))
 			return
 		}
-		if strings.HasSuffix(r.URL.Path, traework.EpChat) {
+		if strings.HasSuffix(r.URL.Path, traework.EpChat) || strings.HasSuffix(r.URL.Path, traework.EpAgentV3Task) {
 			trCalls++
-			b, _ := io.ReadAll(r.Body)
-			var obj map[string]any
-			_ = json.Unmarshal(b, &obj)
-			trModel, _ = obj["model"].(string)
+			trModel = traeTestChatRequestModel(r)
 			// 权益耗尽：traework 用 code=1005 的 402（见 client.go Classify）。
 			w.WriteHeader(http.StatusPaymentRequired)
 			_, _ = w.Write([]byte(`{"code":1005,"message":"plan exhausted","data":null}`))
@@ -906,7 +919,7 @@ func TestAutoNofreeFailoverOnBadModel(t *testing.T) {
 		]}`))
 			return
 		}
-		if strings.HasSuffix(r.URL.Path, traework.EpChat) {
+		if strings.HasSuffix(r.URL.Path, traework.EpChat) || strings.HasSuffix(r.URL.Path, traework.EpAgentV3Task) {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`solo error code=100, the param is invalid`))
 			return
@@ -976,6 +989,287 @@ func TestAutoNofreeSkipsPreCooledPlatform(t *testing.T) {
 	}
 	if wbModel != "glm-5.2" || wbCalls != 1 {
 		t.Fatalf("应由 workbuddy glm-5.2 服务，实际 model=%q calls=%d", wbModel, wbCalls)
+	}
+}
+
+// TestAutoNofreeModelCooldownKeepsSameAccountForOtherModels：auto-* 某模型额度用尽时
+// 只冷却该账号上的该模型（模型级冷却），同账号的下一候选模型应立刻接住请求；
+// 后续请求也应直接跳过已冷却的模型。账号本身不进入整体冷却。
+func TestAutoNofreeModelCooldownKeepsSameAccountForOtherModels(t *testing.T) {
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = nil
+	dynamicModelsCache.fetched = time.Time{}
+	dynamicModelsCache.lastFail = time.Time{}
+	dynamicModelsCache.Unlock()
+
+	wbBody := `{"code":0,"data":{"models":[
+		{"id":"model-cheap","maxInputTokens":131072,"credits":"x0.1 credits"},
+		{"id":"model-alt","maxInputTokens":131072,"credits":"x0.5 credits"}
+	],"agents":[{"name":"cli","models":["model-cheap","model-alt"]}]}}`
+	calls := map[string]int{}
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/console/enterprises/personal/models") {
+				return &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(wbBody)),
+				}, nil
+			}
+			b, _ := io.ReadAll(r.Body)
+			var obj map[string]any
+			_ = json.Unmarshal(b, &obj)
+			m, _ := obj["model"].(string)
+			calls[m]++
+			if m == "model-cheap" {
+				return &http.Response{
+					StatusCode: http.StatusPaymentRequired,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"code":1,"msg":"额度用尽"}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseOK)),
+			}, nil
+		})},
+		ChatBaseCN:      "https://fake.example",
+		BillingBaseCN:   "https://fake.example",
+		ChatBaseGlobal:  "https://fake.example",
+		BillingBaseGlob: "https://fake.example",
+	}
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("第一次请求应同账号切到 model-alt 成功，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if calls["model-cheap"] != 1 || calls["model-alt"] != 1 {
+		t.Fatalf("第一次请求应先试 model-cheap 再同账号切 model-alt，实际 calls=%v", calls)
+	}
+	if st, _ := p.Status("u1"); st.Cooling {
+		t.Fatalf("账号不应整体冷却（应只按模型冷却），实际 status=%+v", st)
+	}
+	if !p.ModelCooling("u1", "model-cheap") {
+		t.Fatal("model-cheap 应在 u1 上处于模型级冷却")
+	}
+	if p.ModelCooling("u1", "model-alt") {
+		t.Fatal("model-alt 不应被冷却")
+	}
+
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("第二次请求应直接改用 model-alt，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if calls["model-cheap"] != 1 || calls["model-alt"] != 2 {
+		t.Fatalf("第二次请求应跳过冷却中的 model-cheap，实际 calls=%v", calls)
+	}
+}
+
+// traeModelCallsHost 构造只含 traework 平台的假上游：
+// EpModels 返回给定 config_info_list 片段；chat 请求交给 onChat 决定响应，
+// 返回的 map 记录每个模型被真实调用了几次。
+func traeModelCallsHost(t *testing.T, modelsJSON string, onChat func(model string, w http.ResponseWriter, calls map[string]int)) (*traework.Client, map[string]int) {
+	t.Helper()
+	calls := map[string]int{}
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, traework.EpModels):
+			_, _ = w.Write([]byte(modelsJSON))
+		case strings.HasSuffix(r.URL.Path, traework.EpChat) || strings.HasSuffix(r.URL.Path, traework.EpAgentV3Task):
+			m := traeTestChatRequestModel(r)
+			calls[m]++
+			onChat(m, w, calls)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(host.Close)
+	tr := traework.New()
+	tr.HTTP = host.Client()
+	tr.AgentHost = host.URL
+	return tr, calls
+}
+
+// traeOnlyHandler 构造只含 traework 平台的 Handler（单账号 tu1，MaxRotate=1）。
+func traeOnlyHandler(t *testing.T, tr *traework.Client) (*Handler, *pool.Pool) {
+	t.Helper()
+	p := testPoolWith(&auth.Auth{UID: "tu1", AccessToken: "tat1", ExpiresAt: 9999999999})
+	return NewHandler(Config{
+		Runtimes: map[provider.Kind]*Runtime{provider.TraeWork: {
+			Kind: provider.TraeWork, Pool: p, Upstream: tr, StaticModels: TraeWorkStaticModels(),
+		}},
+		MaxRotate: 1,
+	}), p
+}
+
+// TestAccessRejectedCoolsModelOnlyNotAccount：TraeWork 对「账号 + 模型」的访问拒绝
+// （HTTP 403 code=4011 access_rejected [U002]，实测 2026-12-30）只应冷却该模型，
+// 绝不能把账号整体冷却 60s —— 否则一次拒绝就让该平台后续所有候选都无号可用
+// （真实日志表现：`chat attempt 10/51` 之后一个请求都发不出去，面板上看起来就是
+// 「什么都没干就进入冷却」）。
+func TestAccessRejectedCoolsModelOnlyNotAccount(t *testing.T) {
+	const models = `{"config_info_list":[
+		{"config_name":"model-a","display_config":{"display_name":"A"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.1}}}"},
+		{"config_name":"model-b","display_config":{"display_name":"B"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.2}}}"}
+	]}`
+	tr, calls := traeModelCallsHost(t, models, func(m string, w http.ResponseWriter, _ map[string]int) {
+		if m == "model-a" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":4011,"message":"access_rejected [U002]"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"index\":0}],\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n"))
+	})
+	h, p := traeOnlyHandler(t, tr)
+
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("第一次请求应切到同账号的 model-b 成功，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if calls["model-a"] != 1 || calls["model-b"] != 1 {
+		t.Fatalf("应先试 model-a（4011）再试 model-b，实际 calls=%v", calls)
+	}
+	if st, _ := p.Status("tu1"); st.Cooling {
+		t.Fatalf("4011 只应冷却模型，账号不应整体冷却，实际 status=%+v", st)
+	}
+	if !p.ModelCooling("tu1", "model-a") {
+		t.Fatal("model-a 应在 tu1 上处于模型级冷却")
+	}
+	if p.ModelCooling("tu1", "model-b") {
+		t.Fatal("model-b 不应被冷却")
+	}
+
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("第二次请求应直接走 model-b，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if calls["model-a"] != 1 {
+		t.Fatalf("第二次请求不应再试冷却中的 model-a，实际 calls=%v", calls)
+	}
+}
+
+// TestMidStreamAccessRejectedKeepsAccount：4011 也可能在**流中途**才出现（超出
+// ChatStream 嗅探窗口后由 Aggregate / StreamWithError 看到），此时错误文案是
+// SOLOStreamError.Error() 的 `code=4011` 形态，而不是 JSON `"code":4011`。
+// 这条路径同样必须只冷却模型、不冷却账号（线上实测就是这样丢的两个账号 60s）。
+func TestMidStreamAccessRejectedKeepsAccount(t *testing.T) {
+	const models = `{"config_info_list":[
+		{"config_name":"model-a","display_config":{"display_name":"A"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.1}}}"},
+		{"config_name":"model-b","display_config":{"display_name":"B"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.2}}}"}
+	]}`
+	// 超过 64KB 嗅探窗口后才发 event:error，强制走 Aggregate 的流内错误路径。
+	pad := strings.Repeat("x", 4096)
+	lateErr := ""
+	for i := 0; i < 20; i++ {
+		lateErr += "event:output\ndata:{\"content\":\"" + pad + "\",\"response\":\"" + pad + "\"}\n\n"
+	}
+	lateErr += "event:error\ndata:{\"code\":4011,\"message\":\"We're sorry, your requests have exceeded the rate limit\"}\n\n"
+
+	tr, calls := traeModelCallsHost(t, models, func(m string, w http.ResponseWriter, _ map[string]int) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if m == "model-a" {
+			_, _ = w.Write([]byte(lateErr))
+			return
+		}
+		_, _ = w.Write([]byte("event:output\ndata:{\"content\":\"hi\",\"response\":\"hi\"}\n\nevent:turn_completion\ndata:{\"task_completion\":true}\n\n"))
+	})
+	h, p := traeOnlyHandler(t, tr)
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("流内 4011 后应切到 model-b 成功，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if calls["model-a"] != 1 || calls["model-b"] != 1 {
+		t.Fatalf("应先试 model-a（流内 4011）再试 model-b，实际 calls=%v", calls)
+	}
+	if st, _ := p.Status("tu1"); st.Cooling {
+		t.Fatalf("流内 4011 也只应冷却模型，账号不应整体冷却，实际 status=%+v", st)
+	}
+	if !p.ModelCooling("tu1", "model-a") {
+		t.Fatal("model-a 应在 tu1 上处于模型级冷却")
+	}
+}
+
+// TestModelUnavailableRemovedFromCandidatesAndList：TraeWork 对「summary」这类伪模型
+// 恒回 HTTP 200 + event:error {"code":4023,"message":"model summary is unavailable for
+// current mode"}（实测 2026-12-29 共 234 次）。该错误与账号无关、换号永远失败，
+// 必须从 /v1/models 与 auto-* 候选清单里摘掉，否则每次请求都要先白试一遍
+// （1 个候选 × 最多 N 个账号）。
+func TestModelUnavailableRemovedFromCandidatesAndList(t *testing.T) {
+	const models = `{"config_info_list":[
+		{"config_name":"summary","display_config":{"display_name":"Summary"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.1}}}"},
+		{"config_name":"model-b","display_config":{"display_name":"B"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.2}}}"}
+	]}`
+	var calls map[string]int
+	tr, hostCalls := traeModelCallsHost(t, models, func(m string, w http.ResponseWriter, c map[string]int) {
+		if m == "summary" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("event:error\ndata:{\"code\":4023,\"message\":\"model summary is unavailable for current mode\",\"extra\":null}\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"index\":0}],\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n"))
+	})
+	calls = hostCalls
+	h, _ := traeOnlyHandler(t, tr)
+
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"auto-nofree","messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("summary 不可用后应故障转移到 model-b，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if calls["summary"] != 1 || calls["model-b"] != 1 {
+		t.Fatalf("应先试 summary（4023）再试 model-b，实际 calls=%v", calls)
+	}
+
+	// /v1/models 不再暴露这个调不通的模型。
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("models code=%d body=%s", rec.Code, rec.Body)
+	}
+	if strings.Contains(rec.Body.String(), `"traework/summary"`) {
+		t.Fatalf("不可用模型 summary 不应出现在 /v1/models: %s", rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"traework/model-b"`) {
+		t.Fatalf("/v1/models 应仍列出 model-b: %s", rec.Body)
+	}
+
+	// 后续请求直接跳过 summary，不再白试。
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("第二次请求应直接走 model-b，实际 code=%d body=%s", rec.Code, rec.Body)
+	}
+	if calls["summary"] != 1 {
+		t.Fatalf("第二次请求不应再试 summary，实际 calls=%v", calls)
 	}
 }
 

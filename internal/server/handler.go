@@ -29,6 +29,12 @@ type Runtime struct {
 	models   []provider.ModelInfo
 	fetched  time.Time
 	lastFail time.Time
+
+	// unavail 记录上游明确回「该模型在当前模式下不可用」的模型 ID → 记录时间。
+	// 由 chat 请求的 4023 / "unavailable for current mode" 回包填充，
+	// 用于把这些模型从 /v1/models 和 auto-* 候选清单里摘掉：这类错误与账号无关，
+	// 换号重试永远失败，不摘除的话每次请求都会先把它们白试一遍。
+	unavail map[string]time.Time
 }
 
 // Config handler 依赖。
@@ -108,8 +114,8 @@ func (h *Handler) accountBindCount(kind provider.Kind) map[string]int {
 	return m
 }
 
-// accountHealthy 判断账号是否可选（未禁用、未冷却）。
-func accountHealthy(p *pool.Pool, uid string) bool {
+// accountHealthy 判断账号是否可选（未禁用、未冷却，且指定模型在该账号上未冷却）。
+func accountHealthy(p *pool.Pool, uid, model string) bool {
 	if uid == "" {
 		return false
 	}
@@ -117,33 +123,141 @@ func accountHealthy(p *pool.Pool, uid string) bool {
 	if !ok {
 		return false
 	}
-	return !st.Disabled && !st.Cooling
+	if st.Disabled || st.Cooling {
+		return false
+	}
+	return !p.ModelCooling(uid, model)
+}
+
+// applySoftRate 处理 soft_rate 类错误。
+//
+// 分两种：真正的限流（429 / 上游明确让你慢点）冷却整个账号；
+// 上游对「账号 + 模型」的访问拒绝（TraeWork 4011）只冷却该模型，
+// 让同账号的其它模型继续服务（见 accessRejectedMsg）。
+func (h *Handler) applySoftRate(rt *Runtime, uid, model, msg string) {
+	if accessRejectedMsg(msg) {
+		rt.Pool.CooldownModel(uid, model, pool.CoolSoft, h.cfg.SoftCooldown, "上游访问拒绝(4011)")
+		log.Printf("chat model cooldown platform=%s uid=%s model=%q reason=access_rejected (keep account)",
+			rt.Kind, uid, model)
+		return
+	}
+	rt.Pool.Cooldown(uid, pool.CoolSoft, h.cfg.SoftCooldown, "429 rate limit")
+}
+
+// accessRejectedMsg 判断 soft_rate 类错误是否属于上游对「该账号 + 该模型」的访问
+// 拒绝，而不是账号额度/整体限流。
+//
+// ★ 实测（TraeWork agent-v3，2026-12-30 16:12:39）：一次 auto-nofree 扫号里 4 个
+// 互不相干的账号在 1.3 秒内依次收到
+//
+//	HTTP 403 {"code":4011,"message":"access_rejected [U002]"}
+//
+// 响应里没有任何内容。这是**上游对该次访问的拒绝**（高频请求触发），同账号的
+// 其它模型依然可用；旧实现按「429 短冷却」把整个账号拉黑 60s，于是 4 次拒绝就
+// 让整个平台无号可用 —— 后续几十个 traework 候选模型一个请求都发不出去
+// （面板上表现为「啥都没干就进入冷却」）。
+//
+// 因此这类错误只做**模型级**冷却（CooldownModel），不冷却账号本身。
+//
+// 两种上游形态都要认：HTTP 响应的 JSON `"code":4011`，以及流内
+// SOLOStreamError.Error() 的 `code=4011`（后者出现在 Aggregate / 流中途）。
+func accessRejectedMsg(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "access_rejected") ||
+		strings.Contains(msg, `"code":4011`) ||
+		strings.Contains(msg, "code=4011")
+}
+
+// isModelUnavailableMsg 判断上游错误文案是否表示「该模型在当前模式下不可用」。
+//
+// ★ 实测（TraeWork agent-v3，2026-12-29）：HTTP 200 + SSE event:error
+//
+//	{"code":4023,"message":"model summary is unavailable for current mode"}
+//
+// 「summary」这类伪模型出现在 /v1/models 里，但永远调不通。它属于请求方错误
+// （ErrBadModel，不冷却账号），换号重试也无用 —— 唯一正确的处理是把模型从
+// 候选清单里摘掉，否则每次请求都要先白试一遍（每次 1 个候选 × 最多 N 个账号）。
+// 同样要同时认 JSON `"code":4023` 与流内 `code=4023` 两种形态。
+func isModelUnavailableMsg(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(msg, `"code":4023`) ||
+		strings.Contains(msg, "code=4023") ||
+		strings.Contains(lower, "unavailable for current mode")
+}
+
+// unavailModelTTL 是「模型在当前模式不可用」记录的保留时长。
+// 上游模型清单缓存 TTL 是 1h，这里留更长一些，避免模型清单一刷新就又白试。
+const unavailModelTTL = 6 * time.Hour
+
+// markModelUnavailable 记录某模型在上游不可用。
+func (h *Handler) markModelUnavailable(rt *Runtime, model string) {
+	model = strings.TrimSpace(model)
+	if rt == nil || model == "" {
+		return
+	}
+	rt.mu.Lock()
+	if rt.unavail == nil {
+		rt.unavail = map[string]time.Time{}
+	}
+	_, seen := rt.unavail[model]
+	rt.unavail[model] = time.Now()
+	rt.mu.Unlock()
+	if !seen {
+		log.Printf("chat model unavailable platform=%s model=%q (drop from model list & auto candidates)",
+			rt.Kind, model)
+	}
+}
+
+// filterUnavailable 从模型清单里摘掉被标记为「当前模式不可用」的模型。
+func (h *Handler) filterUnavailable(rt *Runtime, infos []provider.ModelInfo) []provider.ModelInfo {
+	if rt == nil {
+		return infos
+	}
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if len(rt.unavail) == 0 {
+		return infos
+	}
+	now := time.Now()
+	out := make([]provider.ModelInfo, 0, len(infos))
+	for _, mi := range infos {
+		if at, ok := rt.unavail[mi.ID]; ok && now.Sub(at) < unavailModelTTL {
+			continue
+		}
+		out = append(out, mi)
+	}
+	return out
 }
 
 // pickForUser 按会话亲和挑选账号：优先复用该 user 已绑定的健康账号；
 // 无绑定时（新会话首次选号）：
 //   - 有会话标识 → 最少使用优先，让不同会话分散到不同账号
 //   - 无会话标识 → 回退普通选号策略（允许跨会话串用）
-func (h *Handler) pickForUser(rt *Runtime, user string, tried map[string]bool) *auth.Auth {
-	if u := h.boundAccount(user, rt.Kind); u != "" && !tried[u] && accountHealthy(rt.Pool, u) {
+//
+// model 用于过滤该模型在账号上的独立冷却（同账号其它模型不受影响）。
+func (h *Handler) pickForUser(rt *Runtime, user, model string, tried map[string]bool) *auth.Auth {
+	if u := h.boundAccount(user, rt.Kind); u != "" && !tried[u] && accountHealthy(rt.Pool, u, model) {
 		return rt.Pool.AuthByUID(u)
 	}
 	if user == "" {
-		return rt.Pool.PickExcluding(tried)
+		return rt.Pool.PickExcludingModel(tried, model)
 	}
-	return h.pickLeastSessions(rt, tried)
+	return h.pickLeastSessions(rt, model, tried)
 }
 
-// pickLeastSessions 会话首次选号：从可用（未禁用、未冷却、有积分）且未试过的
-// 账号里，选当前被会话绑定数**最少**者。绑定数相同时回退普通选号策略，
-// 保证不因 UID 序导致永远选中同一个账号。
-func (h *Handler) pickLeastSessions(rt *Runtime, tried map[string]bool) *auth.Auth {
+// pickLeastSessions 会话首次选号：从可用（未禁用、未冷却、指定模型未冷却、
+// 有积分）且未试过的账号里，选当前被会话绑定数**最少**者。绑定数相同时回退
+// 普通选号策略，保证不因 UID 序导致永远选中同一个账号。
+func (h *Handler) pickLeastSessions(rt *Runtime, model string, tried map[string]bool) *auth.Auth {
 	counts := h.accountBindCount(rt.Kind)
 	best := (*auth.Auth)(nil)
 	bestCount := int(^uint(0) >> 1)
 	anyHealthy := false
 	for _, st := range rt.Pool.List() {
 		if tried[st.UID] || st.Disabled || st.Cooling || st.Credits <= 0 {
+			continue
+		}
+		if rt.Pool.ModelCooling(st.UID, model) {
 			continue
 		}
 		anyHealthy = true
@@ -153,13 +267,13 @@ func (h *Handler) pickLeastSessions(rt *Runtime, tried map[string]bool) *auth.Au
 		}
 	}
 	if !anyHealthy {
-		return rt.Pool.PickExcluding(tried)
+		return rt.Pool.PickExcludingModel(tried, model)
 	}
 	// 所有候选都不存在？best 一定非 nil（anyHealthy=true 时至少一个被赋值）。
 	if best != nil {
 		return best
 	}
-	return rt.Pool.PickExcluding(tried)
+	return rt.Pool.PickExcludingModel(tried, model)
 }
 
 func NewHandler(cfg Config) *Handler {
@@ -313,7 +427,7 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 		if len(dynamicModelsCache.ids) > 0 && time.Since(dynamicModelsCache.fetched) < dynamicModelsTTL {
 			out := dynamicModelsCache.ids
 			dynamicModelsCache.RUnlock()
-			return out
+			return h.filterUnavailable(rt, out)
 		}
 		if !dynamicModelsCache.lastFail.IsZero() && time.Since(dynamicModelsCache.lastFail) < modelsFetchFailCooldown {
 			dynamicModelsCache.RUnlock()
@@ -325,7 +439,7 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 	if len(rt.models) > 0 && time.Since(rt.fetched) < dynamicModelsTTL {
 		out := rt.models
 		rt.mu.RUnlock()
-		return out
+		return h.filterUnavailable(rt, out)
 	}
 	if rt.Kind != provider.WorkBuddy && !rt.lastFail.IsZero() && time.Since(rt.lastFail) < modelsFetchFailCooldown {
 		rt.mu.RUnlock()
@@ -362,7 +476,7 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 		dynamicModelsCache.lastFail = time.Time{}
 		dynamicModelsCache.Unlock()
 	}
-	return infos
+	return h.filterUnavailable(rt, infos)
 }
 
 // bodyUser 缺省回退到请求头 X-Session-Id；都没有返回空串（= 不绑定，普通选号）。
@@ -444,7 +558,7 @@ attemptsLoop:
 		for i := 0; i < h.cfg.MaxRotate; i++ {
 			// 会话亲和：优先复用该会话已绑定的健康账号（同一会话尽量走同一账号）；
 			// 绑定账号冷却/失败则回退普通选号（允许跨会话串用）。
-			acct := h.pickForUser(rt, sessionID, tried)
+			acct := h.pickForUser(rt, sessionID, att.model, tried)
 			if acct == nil {
 				break // 该平台无健康账号 → 交给外层切下一个候选平台
 			}
@@ -474,6 +588,11 @@ attemptsLoop:
 			}
 			rc, status, respBody, terr := rt.Upstream.ChatStream(acct, body)
 			if terr != nil {
+				var cre interface{ ClientRequestError() bool }
+				if errors.As(terr, &cre) && cre.ClientRequestError() {
+					writeOpenAIError(w, http.StatusBadRequest, "invalid_request", terr.Error())
+					return
+				}
 				lastErr = terr
 				rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 				continue
@@ -482,9 +601,16 @@ attemptsLoop:
 				kind := rt.Upstream.Classify(status, string(respBody))
 				switch kind {
 				case provider.ErrHardCredit:
-					rt.Pool.Cooldown(acct.UID, pool.CoolHard, h.cfg.HardCooldown, "余额/权益不足")
+					if isSynthetic {
+						// auto-* 合成模型：只冷却该账号上的该模型，同账号其它模型仍可继续服务。
+						rt.Pool.CooldownModel(acct.UID, att.model, pool.CoolHard, h.cfg.HardCooldown, "余额/权益不足")
+						log.Printf("chat model cooldown platform=%s uid=%s model=%q (keep account for other models)",
+							rt.Kind, acct.UID, att.model)
+					} else {
+						rt.Pool.Cooldown(acct.UID, pool.CoolHard, h.cfg.HardCooldown, "余额/权益不足")
+					}
 				case provider.ErrSoftRate:
-					rt.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "429 rate limit")
+					h.applySoftRate(rt, acct.UID, att.model, string(respBody))
 				case provider.ErrSessionDead:
 					rt.Pool.Disable(acct.UID, "session dead")
 				case provider.ErrNotFound:
@@ -495,6 +621,9 @@ attemptsLoop:
 					// ★ 但如果是 auto-* 合成模型（模型由服务端从动态清单挑选），
 					// 过期/失效的候选不应终止整个请求，继续尝试下一个候选平台；
 					// 仅当客户端显式指定了模型名时才立即 400 退出。
+					if isModelUnavailableMsg(string(respBody)) {
+						h.markModelUnavailable(rt, att.model)
+					}
 					lastErr = &provider.Error{Kind: kind, Status: status, Msg: string(respBody)}
 					if isSynthetic {
 						log.Printf("chat bad-model on synthetic candidate platform=%s model=%q, failover to next candidate",
@@ -509,25 +638,40 @@ attemptsLoop:
 				continue
 			}
 			defer rc.Close()
-			rt.Pool.NoteSuccess(acct.UID)
-			// 会话亲和：只有账号成功服务才固化绑定，保证绑定始终是健康账号。
-			h.bindAccount(sessionID, rt.Kind, acct.UID)
 			if peek.Stream {
+				rt.Pool.NoteSuccess(acct.UID)
+				// 会话亲和：只有账号成功服务才固化绑定，保证绑定始终是健康账号。
+				h.bindAccount(sessionID, rt.Kind, acct.UID)
 				// 流式路径：上游可能在流**中途**才发错误（超出嗅探预读窗口的
 				// 场景）。StreamErrors 让实现方把这类错误回调出来，
 				// 以便按类别冷却账号 —— 否则错误只以 SSE 事件形式下发给
 				// 客户端，账号状态却仍被记为"成功"。
 				if se, ok := rt.Upstream.(provider.StreamErrorReporter); ok {
 					_ = se.StreamWithError(w, rc, func(kind provider.ErrKind, msg string) {
+						// 【诊断】流中途才出现的上游业务错误：ChatStream 的嗅探窗口
+						// 没抓到，只能在这里看到。没有这行日志时，账号冷却看起来
+						// 就是「无缘无故」发生的（骨架位置见 §6.3 说明）。
+						log.Printf("chat stream in-band error platform=%s uid=%s model=%q kind=%s msg=%s",
+							rt.Kind, acct.UID, att.model, kind, provider.TruncateText(msg, 200))
 						switch kind {
 						case provider.ErrHardCredit:
-							rt.Pool.Cooldown(acct.UID, pool.CoolHard, h.cfg.HardCooldown, "流内错误: "+msg)
-						case provider.ErrSoftRate, provider.ErrNotFound:
+							if isSynthetic {
+								rt.Pool.CooldownModel(acct.UID, att.model, pool.CoolHard, h.cfg.HardCooldown, "流内错误: "+msg)
+							} else {
+								rt.Pool.Cooldown(acct.UID, pool.CoolHard, h.cfg.HardCooldown, "流内错误: "+msg)
+							}
+						case provider.ErrSoftRate:
+							h.applySoftRate(rt, acct.UID, att.model, msg)
+						case provider.ErrNotFound:
 							rt.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "流内错误: "+msg)
 						case provider.ErrSessionDead:
 							rt.Pool.Disable(acct.UID, "流内 session dead")
 						case provider.ErrBadModel:
-							// 请求方错误：与账号无关，不冷却、不记错
+							// 请求方错误：与账号无关，不冷却、不记错；
+							// 明确「当前模式不可用」的模型顺手摘出候选清单。
+							if isModelUnavailableMsg(msg) {
+								h.markModelUnavailable(rt, att.model)
+							}
 							log.Printf("stream in-band bad-model uid=%s: %s", acct.UID, msg)
 						default:
 							rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
@@ -540,9 +684,47 @@ attemptsLoop:
 			}
 			resp, err := rt.Upstream.Aggregate(rc)
 			if err != nil {
+				// 非流式聚合遇到上游事件流内业务错误（如 200 + event:error 4011）：
+				// 按错误类别冷却/轮换账号，而不是直接 502。
+				var ke interface{ Kind() provider.ErrKind }
+				if errors.As(err, &ke) {
+					kind := ke.Kind()
+					// 【诊断】同上：非流式聚合遇到的上游业务错误，之前完全没有日志。
+					log.Printf("chat aggregate in-band error platform=%s uid=%s model=%q kind=%s msg=%s",
+						rt.Kind, acct.UID, att.model, kind, provider.TruncateText(err.Error(), 200))
+					switch kind {
+					case provider.ErrHardCredit:
+						if isSynthetic {
+							rt.Pool.CooldownModel(acct.UID, att.model, pool.CoolHard, h.cfg.HardCooldown, "余额/权益不足")
+						} else {
+							rt.Pool.Cooldown(acct.UID, pool.CoolHard, h.cfg.HardCooldown, "余额/权益不足")
+						}
+					case provider.ErrSoftRate:
+						h.applySoftRate(rt, acct.UID, att.model, err.Error())
+					case provider.ErrSessionDead:
+						rt.Pool.Disable(acct.UID, "session dead")
+					case provider.ErrNotFound:
+						rt.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "upstream 404")
+					case provider.ErrBadModel:
+						if isModelUnavailableMsg(err.Error()) {
+							h.markModelUnavailable(rt, att.model)
+						}
+						lastErr = &provider.Error{Kind: kind, Status: http.StatusBadRequest, Msg: err.Error()}
+						if !isSynthetic {
+							break attemptsLoop
+						}
+					default:
+						rt.Pool.NoteError(acct.UID, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
+					}
+					lastErr = &provider.Error{Kind: kind, Status: http.StatusBadGateway, Msg: err.Error()}
+					continue
+				}
 				writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
 				return
 			}
+			rt.Pool.NoteSuccess(acct.UID)
+			// 会话亲和：只有账号成功服务才固化绑定，保证绑定始终是健康账号。
+			h.bindAccount(sessionID, rt.Kind, acct.UID)
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}

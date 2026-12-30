@@ -210,7 +210,9 @@ func (h *Handler) apiWbPoll(w http.ResponseWriter, r *http.Request) {
 	if !h.guard(w, r) {
 		return
 	}
-	var req struct{ FlowID string `json:"flow_id"` }
+	var req struct {
+		FlowID string `json:"flow_id"`
+	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	f := h.getFlow(req.FlowID, "workbuddy")
 	if f == nil {
@@ -234,6 +236,9 @@ func (h *Handler) apiWbPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	h.dropFlow(req.FlowID)
 	h.reloadPools()
+	if p := h.cfg.Pools[provider.WorkBuddy]; p != nil {
+		p.Reenable(res.UID) // 重登成功恢复账号（含此前 session 失效被禁用的账号）
+	}
 	log.Printf("[admin] WorkBuddy 账号已添加: uid=%s nickname=%s -> %s", res.UID, res.Nickname, fp)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "done": true, "uid": res.UID, "nickname": res.Nickname, "file": fp,
@@ -299,6 +304,9 @@ func (h *Handler) apiTwPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	h.dropFlow(req.FlowID)
 	h.reloadPools()
+	if p := h.cfg.Pools[provider.TraeWork]; p != nil {
+		p.Reenable(res.UID) // 重登成功恢复账号（含此前 session 失效被禁用的账号）
+	}
 	log.Printf("[admin] TraeWork 账号已添加: uid=%s nickname=%s -> %s", res.UID, res.Nickname, fp)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "done": true, "uid": res.UID, "nickname": res.Nickname, "file": fp,
@@ -381,8 +389,8 @@ func (h *Handler) apiCheckin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":    true,
-		"note":  "签到由容器内定时器按 09:00 / 21:00 自动执行；手动签到请查看日志 docker logs workbuddy-wild",
+		"ok":   true,
+		"note": "签到由容器内定时器按 09:00 / 21:00 自动执行；手动签到请查看日志 docker logs workbuddy-wild",
 	})
 }
 

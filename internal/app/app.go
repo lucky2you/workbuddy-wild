@@ -948,6 +948,10 @@ func (a *App) completeLogin(r login.Result) {
 	}
 	log.Printf("workbuddy 登录凭证已保存 uid=%s file=%s", r.UID, filepath.Base(fp))
 	a.reloadAccounts()
+	if rt := a.runtime(provider.WorkBuddy); rt != nil && rt.Pool != nil {
+		rt.Pool.Reenable(r.UID) // 重登成功恢复账号（含此前 session 失效被禁用的账号）
+	}
+	a.emitAccounts()
 	name := r.Nickname
 	if name == "" && len(r.UID) >= 8 {
 		name = r.UID[:8]
@@ -991,6 +995,10 @@ func (a *App) completeTraeLogin(r logintrae.Result) {
 	}
 	log.Printf("traework 登录凭证已保存 uid=%s file=%s", r.UID, filepath.Base(fp))
 	a.reloadAccounts()
+	if rt := a.runtime(provider.TraeWork); rt != nil && rt.Pool != nil {
+		rt.Pool.Reenable(r.UID) // 重登成功恢复账号（含此前 session 失效被禁用的账号）
+	}
+	a.emitAccounts()
 	name := r.Nickname
 	if name == "" && len(r.UID) >= 8 {
 		name = r.UID[:8]
@@ -1038,7 +1046,6 @@ func (a *App) reloadAccounts() {
 			rt.Pool.SyncToDir(auths)
 		}
 	}
-	a.emitAccounts()
 }
 
 // CheckinAccount 单个账号立即签到。
@@ -1347,8 +1354,10 @@ func (w *logWriter) maybeRotate() {
 	_ = os.Rename(fp, fp+".1")
 	if f, err := os.OpenFile(fp, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
 		w.app.logFile = f
+		// 注意：Write 由标准库 log 包在持锁状态下调用，这里绝不能再用 log.Printf
+		//（同一把 Logger.mu 不可重入，会永久死锁，导致整个实例的日志与请求全部卡死）。
+		_, _ = f.WriteString("日志已轮转（旧日志见 app.log.1）\n")
 	}
-	log.Printf("日志已轮转（旧日志见 app.log.1）")
 }
 
 // OpenLogFile 用系统记事本打开日志文件（先确保文件存在）。

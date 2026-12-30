@@ -27,7 +27,7 @@
 
 ### v0.7.6
 - **透出上游模型积分倍率**：/v1/models 输出 `credit_multiplier`（免费 0 / 正常倍率 / 未知省略三态）
-- **新增合成模型 `auto-free` / `auto-nofree`**：跨 workbuddy + trae 自动选当前可用、费率最低的模型（auto-free 含免费，auto-nofree 忽略免费）
+- **新增合成模型 `auto-free` / `auto-nofree`**：跨 workbuddy + trae 自动选当前可用、费率最低的模型（auto-free 含免费，auto-nofree 忽略免费）；某模型额度用尽时按 `(账号, 模型)` 冷却，同账号其它模型可自动接替（不再连坐整账号）
 - **会话亲和**：同一会话（请求体 `user` 优先，回退 `X-Session-Id` 头）复用同一账号，不同会话尽量分散账号
 - 新增加请求/选号诊断日志（`chat session` / `chat pick`），便于排查多会话账号分配
 

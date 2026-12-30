@@ -11,6 +11,7 @@ import (
 	"math"
 
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -35,6 +36,8 @@ var sessionDeadMarkers = []string{"login", "token 失效", "token invalid", "ses
 // 换账号、重试都无用，因此归入 provider.ErrBadModel（不冷却账号）。
 //
 // 选词刻意保守，只取足够独特的片段，避免误伤正常回答里恰好出现的词。
+var reV3Code4011 = regexp.MustCompile(`(?i)"code"\s*:\s*"?4011"?`)
+
 var inBandErrorMarkers = []string{"solo error code=", "the param is invalid"}
 
 // inBandPatterns 声明 traework 200 正文里可能出现的**各类**错误。
@@ -71,8 +74,11 @@ func inBandErrorLookup(prefix string) (string, bool, bool) {
 	lower := strings.ToLower(prefix)
 	for _, p := range inBandPatterns {
 		if p.Event != "" && provider.SSEEventName(prefix, p.Event) {
-			// 信封类：消息可能为空，交给 Classify 按 code 细分。
-			return "", true, p.Drop
+			if payload, ok := provider.ExtractSSEErrorPayload(prefix); ok {
+				return payload, true, p.Drop
+			}
+			// 错误信封的 data 可能跨 chunk：等它收全再返回，避免空消息回退成 1005。
+			return "", true, false
 		}
 		for _, m := range p.Contains {
 			if strings.Contains(lower, strings.ToLower(m)) {
@@ -86,6 +92,10 @@ func inBandErrorLookup(prefix string) (string, bool, bool) {
 // Classify 按 HTTP 状态码 + body 判定错误类别。
 func Classify(status int, body string) provider.ErrKind {
 	lower := strings.ToLower(body)
+	if reV3Code4011.MatchString(body) || strings.Contains(lower, "access_rejected [u002]") ||
+		strings.Contains(lower, "exceeded the rate limit") {
+		return provider.ErrSoftRate
+	}
 	// 正文内错误（由 SniffInBandError 归一化成 400 + 原文）优先判定。
 	for _, m := range inBandErrorMarkers {
 		if strings.Contains(lower, strings.ToLower(m)) {
@@ -311,6 +321,76 @@ func normalizeExpiresAt(v int64) int64 {
 }
 
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	payload, perr := parseAgentV3Payload(body)
+	if perr == nil && payload != nil {
+		if _, hasMsgs := payload["messages"]; hasMsgs {
+			model := agentV3Str(payload["model"])
+			explicitSession := ""
+			if s, ok := payload["user"].(string); ok {
+				explicitSession = s
+			}
+			scope := ""
+			if a != nil {
+				scope = a.UID
+			}
+			v3req, berr := BuildAgentV3Request(a, payload, AgentV3Options{
+				ModelKey:        model,
+				Effort:          AgentV3Effort(model, payload),
+				SessionScope:    scope,
+				ExplicitSession: explicitSession,
+			})
+			if berr != nil {
+				var ae *AgentV3Error
+				if errors.As(berr, &ae) {
+					log.Printf("traework chat_stream uid=%s: agent-v3 request rejected: %s", scope, truncate(ae.Msg, 200))
+					return nil, http.StatusBadRequest, []byte(ae.Msg), berr
+				}
+				return nil, 0, nil, berr
+			}
+			return c.chatStreamV3(a, v3req)
+		}
+	}
+	return c.chatStreamLegacy(a, body)
+}
+
+func (c *Client) chatStreamV3(a *auth.Auth, reqV3 *AgentV3Request) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	sealed, pin, at, atMs, err := sealV3(reqV3.Body, time.Now())
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, c.agentBase()+EpAgentV3Task, bytes.NewReader([]byte(sealed)))
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	applyV3Headers(req, a, pin, at, atMs)
+	hc := c.HTTP
+	if c.StreamHTTP != nil {
+		hc = c.StreamHTTP
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		log.Printf("traework chat_stream uid=%s: agent-v3 transport error: %v", a.UID, err)
+		return nil, 0, nil, err
+	}
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		kind := Classify(resp.StatusCode, string(raw))
+		log.Printf("traework chat_stream uid=%s: agent-v3 upstream %d %s body=%s", a.UID, resp.StatusCode, kind, truncate(string(raw), 200))
+		return nil, resp.StatusCode, raw, nil
+	}
+	sniffed, msg, hit := provider.SniffInBandError(resp.Body, inBandErrorLookup, 64<<10, 8*time.Second)
+	if hit {
+		if strings.TrimSpace(msg) == "" {
+			msg = inBandEnvelopeFallback
+		}
+		log.Printf("traework chat_stream uid=%s: agent-v3 upstream 200 in-band error: %s", a.UID, truncate(msg, 200))
+		return nil, http.StatusBadRequest, []byte(msg), nil
+	}
+	return &agentV3Stream{Reader: sniffed, closer: sniffed, req: reqV3}, resp.StatusCode, nil, nil
+}
+
+func (c *Client) chatStreamLegacy(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	req, err := http.NewRequest(http.MethodPost, c.agentBase()+EpChat, bytes.NewReader(PrepareBody(body)))
 	if err != nil {
 		return nil, 0, nil, err
@@ -332,11 +412,8 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 		log.Printf("traework chat_stream uid=%s: upstream %d %s body=%s", a.UID, resp.StatusCode, kind, truncate(string(raw), 200))
 		return nil, resp.StatusCode, raw, nil
 	}
-	// HTTP 200 也可能是错误（见 inBandPatterns）：预读开头若干字节做嗅探，
-	// 命中则归一化成 400 交给上层 Classify；未命中则原样放行，流内容不丢。
 	sniffed, msg, hit := provider.SniffInBandError(resp.Body, inBandErrorLookup, 64<<10, 8*time.Second)
 	if hit {
-		// 信封类错误的 message 恒为空，兜底补上分类名，避免上层拿到空字符串。
 		if strings.TrimSpace(msg) == "" {
 			msg = inBandEnvelopeFallback
 		}
@@ -400,6 +477,7 @@ func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 	var resp struct {
 		ConfigInfoList []struct {
 			ConfigName    string `json:"config_name"`
+			IsInvisible   bool   `json:"is_invisible_to_user"`
 			DisplayConfig struct {
 				DisplayName string `json:"display_name"`
 			} `json:"display_config"`
@@ -414,7 +492,7 @@ func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 	out := make([]provider.ModelInfo, 0, len(resp.ConfigInfoList))
 	for _, cfg := range resp.ConfigInfoList {
 		name := strings.TrimSpace(cfg.ConfigName)
-		if name == "" || seen[name] {
+		if name == "" || seen[name] || cfg.IsInvisible {
 			continue
 		}
 		seen[name] = true

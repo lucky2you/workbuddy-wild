@@ -149,7 +149,12 @@ func SniffInBandError(rc io.ReadCloser, lookup InBandErrorLookup, limit int, wai
 					head := buf[:idx]
 					if bytes.Contains(head, []byte(`"content"`)) ||
 						bytes.Contains(head, []byte(`"reasoning_content"`)) ||
-						bytes.Contains(head, []byte(`"finish_reason"`)) {
+						bytes.Contains(head, []byte(`"finish_reason"`)) ||
+						bytes.Contains(head, []byte(`"thought"`)) ||
+						bytes.Contains(head, []byte(`"raw_messages"`)) ||
+						bytes.Contains(head, []byte(`"task_id"`)) ||
+						bytes.Contains(head, []byte(`event:agent_identity`)) ||
+						bytes.Contains(head, []byte(`event:task_created`)) {
 						break
 					}
 				}
@@ -207,6 +212,62 @@ func firstSSEContentStrict(raw string) (string, bool) {
 		}
 		if txt := strings.TrimSpace(c.Message.Content); txt != "" {
 			return txt, true
+		}
+	}
+	if payload, ok := ExtractSSEErrorPayload(raw); ok {
+		return payload, true
+	}
+	return "", false
+}
+
+// ExtractSSEErrorPayload 从 SSE 文本中提取错误信封（旧 SOLO event:error / v3 error /
+// 首帧裸 JSON 错误）的原始 data JSON 或可读消息。
+func ExtractSSEErrorPayload(raw string) (string, bool) {
+	var candidates []string
+	if strings.Contains(raw, "data:") {
+		for _, seg := range strings.Split(raw, "data:") {
+			s := strings.TrimSpace(seg)
+			if s != "" {
+				candidates = append(candidates, s)
+			}
+		}
+	} else {
+		if s := strings.TrimSpace(raw); s != "" {
+			candidates = append(candidates, s)
+		}
+	}
+	for _, s := range candidates {
+		if s == "[DONE]" || !strings.HasPrefix(s, "{") {
+			continue
+		}
+		var o map[string]any
+		if json.Unmarshal([]byte(s), &o) != nil {
+			continue
+		}
+		if _, hasChoices := o["choices"]; hasChoices {
+			continue
+		}
+		code, hasCode := o["code"]
+		errv, hasErr := o["error"]
+		msg := ""
+		for _, k := range []string{"message", "msg"} {
+			if v, ok := o[k].(string); ok && strings.TrimSpace(v) != "" {
+				msg = v
+				break
+			}
+		}
+		if em, ok := o["error"].(map[string]any); ok {
+			if v, ok := em["message"].(string); ok && strings.TrimSpace(v) != "" {
+				msg = v
+			}
+			if code == nil {
+				if c, ok := em["code"]; ok {
+					code, hasCode = c, true
+				}
+			}
+		}
+		if (hasCode && code != nil) || (hasErr && errv != nil) || msg != "" {
+			return s, true
 		}
 	}
 	return "", false

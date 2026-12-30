@@ -98,6 +98,75 @@ func TestPickExcludingNilWhenAllUnavailable(t *testing.T) {
 	}
 }
 
+func TestCooldownModelOnlyAffectsThatModel(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.SetCredits("u1", 100)
+	p.CooldownModel("u1", "model-a", CoolHard, time.Hour, "额度用尽")
+
+	if !p.ModelCooling("u1", "model-a") {
+		t.Fatal("model-a should be cooling on u1")
+	}
+	if p.ModelCooling("u1", "model-b") {
+		t.Fatal("model-b should not be cooling on u1")
+	}
+	if got := p.PickExcludingModel(nil, "model-a"); got != nil {
+		t.Fatalf("model-a should not pick u1, got %+v", got)
+	}
+	if got := p.PickExcludingModel(nil, "model-b"); got == nil || got.UID != "u1" {
+		t.Fatalf("model-b should still pick u1, got %+v", got)
+	}
+	// 账号本身未进入整体冷却（面板/账号级 Pick 不受影响）。
+	st, _ := p.Status("u1")
+	if st.Cooling {
+		t.Fatalf("account should not be account-level cooling: %+v", st)
+	}
+	if _, ok := st.ModelCooling["model-a"]; !ok {
+		t.Fatalf("status should expose model cooling: %+v", st)
+	}
+}
+
+func TestCooldownModelExpiresAndPersists(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "state.json")
+	p := New(fp)
+	p.Add(&auth.Auth{UID: "u1"})
+	p.CooldownModel("u1", "model-a", CoolHard, time.Hour, "额度用尽")
+
+	p2 := New(fp)
+	p2.Add(&auth.Auth{UID: "u1"})
+	if p2.PickExcludingModel(nil, "model-a") != nil {
+		t.Fatal("model cooldown lost after reload")
+	}
+	if got := p2.PickExcludingModel(nil, "model-b"); got == nil || got.UID != "u1" {
+		t.Fatalf("other model should stay available after reload, got %+v", got)
+	}
+
+	p3 := New("")
+	p3.Add(&auth.Auth{UID: "u1"})
+	p3.CooldownModel("u1", "model-a", CoolHard, time.Millisecond, "额度用尽")
+	time.Sleep(5 * time.Millisecond)
+	if p3.ModelCooling("u1", "model-a") {
+		t.Fatal("model cooldown should expire")
+	}
+	if got := p3.PickExcludingModel(nil, "model-a"); got == nil || got.UID != "u1" {
+		t.Fatalf("expired model cooldown should allow pick, got %+v", got)
+	}
+}
+
+func TestReenableClearsModelCooldown(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.CooldownModel("u1", "model-a", CoolHard, time.Hour, "额度用尽")
+	p.ReenableIfCredits("u1", 500)
+	if p.ModelCooling("u1", "model-a") {
+		t.Fatal("checkin reenable should clear model cooldowns")
+	}
+	if got := p.PickExcludingModel(nil, "model-a"); got == nil {
+		t.Fatal("model-a should be available after reenable")
+	}
+}
+
 func TestCooldownPersists(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
@@ -129,6 +198,37 @@ func TestDisablePersists(t *testing.T) {
 	st, _ := p2.Status("u1")
 	if !st.Disabled || st.Reason != "12153 session dead" {
 		t.Errorf("status=%+v", st)
+	}
+}
+
+func TestReenableClearsDisabledAndPersists(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "state.json")
+	p := New(fp)
+	p.Add(&auth.Auth{UID: "u1"})
+	p.CooldownModel("u1", "model-a", CoolHard, time.Hour, "余额不足")
+	p.Disable("u1", "12153 session dead")
+	p.Reenable("u1")
+
+	st, ok := p.Status("u1")
+	if !ok || st.Disabled || st.Cooling || st.Reason != "" {
+		t.Fatalf("status after relogin = %+v ok=%v", st, ok)
+	}
+	if p.ModelCooling("u1", "model-a") {
+		t.Fatal("relogin should clear model cooldowns")
+	}
+	if got := p.PickExcludingModel(nil, "model-a"); got == nil || got.UID != "u1" {
+		t.Fatalf("relogged-in account should be pickable, got %+v", got)
+	}
+
+	// 重新加载后仍为可用（禁用状态已从 state.json 清除）。
+	p2 := New(fp)
+	p2.Add(&auth.Auth{UID: "u1"})
+	if st2, _ := p2.Status("u1"); st2.Disabled {
+		t.Fatalf("disabled flag persisted after relogin: %+v", st2)
+	}
+	if got := p2.Pick(); got == nil || got.UID != "u1" {
+		t.Fatalf("relogged-in account should be pickable after reload, got %+v", got)
 	}
 }
 

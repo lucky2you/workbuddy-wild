@@ -156,6 +156,7 @@ button, input, select, textarea, label, a,
 .acct-status.ok { color: var(--ok); }
 .acct-status.warn { color: var(--warn); }
 .acct-status.err { color: var(--err); }
+.acct-row2 .btn.relogin { flex: none; padding: 1px 7px; font-size: 11px; color: var(--accent2); border-color: #cfe0fb; }
 
 /* 「正在调用」徽标 */
 .live-badge {

@@ -81,6 +81,12 @@ func (k CoolKind) String() string {
 	return "unknown"
 }
 
+// ModelCool 账号内单个模型的冷却记录（不影响同账号其它模型）。
+type ModelCool struct {
+	Until  time.Time `json:"until"`
+	Reason string    `json:"reason,omitempty"`
+}
+
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
 	UID            string    `json:"uid"`
@@ -95,6 +101,10 @@ type Status struct {
 	LastCheckinAt  time.Time `json:"last_checkin_at,omitempty"`
 	LastCheckinMsg string    `json:"last_checkin_msg,omitempty"`
 
+	// ModelCooling 按模型冷却中的记录（模型名 → 冷却信息）。
+	// 仅该模型不可用，同账号其它模型仍可参与选号。
+	ModelCooling map[string]ModelCool `json:"model_cooling,omitempty"`
+
 	// LastUsedAt 最近一次被挑选调用的时间（含成功与失败），零值 = 从未调用。
 	LastUsedAt time.Time `json:"last_used_at,omitempty"`
 	// LastCallCredits 最后一次调用前的积分快照（供面板显示消耗量）。
@@ -108,6 +118,8 @@ type entry struct {
 	reason   string
 	until    time.Time
 	errCount int
+
+	modelCool map[string]ModelCool // 模型名 → 该账号上的模型级冷却
 
 	lastCheckinOK  bool
 	lastCheckinAt  time.Time
@@ -127,6 +139,18 @@ func (e *entry) healthy(now time.Time) bool {
 	return true
 }
 
+// healthyFor 账号整体健康且（若指定 model）该模型未处于冷却中。
+func (e *entry) healthyFor(now time.Time, model string) bool {
+	if !e.healthy(now) {
+		return false
+	}
+	if model == "" {
+		return true
+	}
+	mc, ok := e.modelCool[model]
+	return !ok || !now.Before(mc.Until)
+}
+
 // stateFile 持久化格式。
 type accountState struct {
 	Credits        int64     `json:"credits"`
@@ -136,6 +160,8 @@ type accountState struct {
 	LastCheckinOK  bool      `json:"last_checkin_ok,omitempty"`
 	LastCheckinAt  time.Time `json:"last_checkin_at,omitempty"`
 	LastCheckinMsg string    `json:"last_checkin_msg,omitempty"`
+
+	ModelCooling map[string]ModelCool `json:"model_cooling,omitempty"`
 
 	LastUsedAt      time.Time `json:"last_used_at,omitempty"`
 	LastCallCredits int64     `json:"last_call_credits,omitempty"`
@@ -221,14 +247,20 @@ func (p *Pool) Pick() *auth.Auth {
 // 才能保证「本次选中 ≠ 上次选中」。否则负载均衡/优先过期会反复选中同一个
 // 快照值最优的账号。若排除后无可用账号，说明已轮完一圈，允许回到起点。
 func (p *Pool) PickExcluding(tried map[string]bool) *auth.Auth {
+	return p.PickExcludingModel(tried, "")
+}
+
+// PickExcludingModel 按当前策略挑选，跳过 tried 中以及指定 model 处于冷却中的账号。
+// model 为空等价于 PickExcluding（不检查模型级冷却）。
+func (p *Pool) PickExcludingModel(tried map[string]bool, model string) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 
-	cands := p.healthyLocked(now, tried)
+	cands := p.healthyLocked(now, tried, model)
 	if len(cands) == 0 && len(tried) > 0 {
 		// 已试完全部可用账号：允许重复（调用方通常也该结束重试循环了）
-		cands = p.healthyLocked(now, nil)
+		cands = p.healthyLocked(now, nil, model)
 	}
 	if len(cands) == 0 {
 		return nil
@@ -244,15 +276,15 @@ func (p *Pool) PickExcluding(tried map[string]bool) *auth.Auth {
 	}
 }
 
-// healthyLocked 收集当前可用（未禁用、未冷却、未在 tried 中）的账号。
+// healthyLocked 收集当前可用（未禁用、未冷却、未在 tried 中、且指定模型未冷却）的账号。
 // 调用方需持有 p.mu。
-func (p *Pool) healthyLocked(now time.Time, tried map[string]bool) []*entry {
+func (p *Pool) healthyLocked(now time.Time, tried map[string]bool, model string) []*entry {
 	out := make([]*entry, 0, len(p.byUID))
 	for uid, e := range p.byUID {
 		if tried != nil && tried[uid] {
 			continue
 		}
-		if !e.healthy(now) {
+		if !e.healthyFor(now, model) {
 			continue
 		}
 		out = append(out, e)
@@ -368,6 +400,48 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 	p.saveLocked()
 }
 
+// CooldownModel 只冷却指定账号上的指定模型至 now+d，同账号其它模型仍可被选中。
+func (p *Pool) CooldownModel(uid, model string, kind CoolKind, d time.Duration, reason string) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		p.Cooldown(uid, kind, d, reason)
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	if e.modelCool == nil {
+		e.modelCool = map[string]ModelCool{}
+	}
+	now := time.Now()
+	for m, mc := range e.modelCool {
+		if !now.Before(mc.Until) {
+			delete(e.modelCool, m)
+		}
+	}
+	e.modelCool[model] = ModelCool{Until: now.Add(d), Reason: reason}
+	e.errCount = 0
+	p.saveLocked()
+}
+
+// ModelCooling 判断账号在指定模型上是否处于冷却中。
+func (p *Pool) ModelCooling(uid, model string) bool {
+	if model == "" {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return false
+	}
+	mc, ok := e.modelCool[model]
+	return ok && time.Now().Before(mc.Until)
+}
+
 // Disable 永久禁用（session 死亡），需人工重登后手工恢复或文件替换。
 func (p *Pool) Disable(uid, reason string) {
 	p.mu.Lock()
@@ -375,6 +449,20 @@ func (p *Pool) Disable(uid, reason string) {
 	if e, ok := p.byUID[uid]; ok {
 		e.disabled = true
 		e.reason = reason
+	}
+	p.saveLocked()
+}
+
+// Reenable 人工重新登录成功后恢复账号：清除禁用、冷却、错误计数与模型冷却。
+func (p *Pool) Reenable(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		e.disabled = false
+		e.reason = ""
+		e.until = time.Time{}
+		e.errCount = 0
+		e.modelCool = nil
 	}
 	p.saveLocked()
 }
@@ -389,6 +477,7 @@ func (p *Pool) ReenableIfCredits(uid string, remain int64) {
 			e.until = time.Time{}
 			e.reason = ""
 			e.errCount = 0
+			e.modelCool = nil // 签到到账后同时解除模型级冷却
 		}
 	}
 	p.saveLocked()
@@ -477,6 +566,15 @@ func (p *Pool) List() []Status {
 
 func (p *Pool) statusOf(uid string, e *entry) Status {
 	now := time.Now()
+	var mc map[string]ModelCool
+	for m, c := range e.modelCool {
+		if now.Before(c.Until) {
+			if mc == nil {
+				mc = map[string]ModelCool{}
+			}
+			mc[m] = c
+		}
+	}
 	return Status{
 		UID:             uid,
 		Nickname:        e.a.Nickname,
@@ -489,6 +587,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		LastCheckinOK:   e.lastCheckinOK,
 		LastCheckinAt:   e.lastCheckinAt,
 		LastCheckinMsg:  e.lastCheckinMsg,
+		ModelCooling:    mc,
 		LastUsedAt:      e.lastUsedAt,
 		LastCallCredits: e.lastCallCredits,
 	}
@@ -518,6 +617,8 @@ func (p *Pool) load() {
 			lastCheckinAt:  s.LastCheckinAt,
 			lastCheckinMsg: s.LastCheckinMsg,
 
+			modelCool: s.ModelCooling,
+
 			lastUsedAt:      s.LastUsedAt,
 			lastCallCredits: s.LastCallCredits,
 		}
@@ -529,8 +630,18 @@ func (p *Pool) saveLocked() {
 	if p.stateFp == "" {
 		return
 	}
+	now := time.Now()
 	sf := stateFile{Accounts: map[string]accountState{}, RRLast: p.rrLast}
 	for uid, e := range p.byUID {
+		var mc map[string]ModelCool
+		for m, c := range e.modelCool {
+			if now.Before(c.Until) {
+				if mc == nil {
+					mc = map[string]ModelCool{}
+				}
+				mc[m] = c
+			}
+		}
 		sf.Accounts[uid] = accountState{
 			Credits:        e.credits,
 			Disabled:       e.disabled,
@@ -539,6 +650,8 @@ func (p *Pool) saveLocked() {
 			LastCheckinOK:  e.lastCheckinOK,
 			LastCheckinAt:  e.lastCheckinAt,
 			LastCheckinMsg: e.lastCheckinMsg,
+
+			ModelCooling: mc,
 
 			LastUsedAt:      e.lastUsedAt,
 			LastCallCredits: e.lastCallCredits,

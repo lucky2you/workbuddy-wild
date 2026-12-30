@@ -15,6 +15,7 @@ const (
 	Function       = "solo_work_lite"
 
 	EpChat          = "/api/agent/v3/llm_utils_chat"
+	EpAgentV3Task   = "/api/agent/v3/create_agent_task"
 	EpModels        = "/api/ide/v1/get_detail_param"
 	EpExchange      = "/cloudide/api/v3/trae/oauth/ExchangeToken"
 	EpUserInfo      = "/cloudide/api/v3/trae/GetUserInfo"
