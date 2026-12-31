@@ -39,8 +39,11 @@ const (
 
 	v3AvailableToolSlots = 16
 	v3PlaceholderPrefix  = "__trae_client_tool_slot_"
-	v3UIInputBudget      = 950_000
-	v3UIShownChars       = 120_000
+	// v3InputMax 是上游对 user_input JSON 的字节上限（实测 262143 字节
+	// 放行、262147 字节回 403 4011 access_rejected，见 plugins#3142）。
+	// 超过它时 user_input / query / raw_input 只带 prompt 末尾 1000 字符，
+	// 完整 prompt 只放在 render_context.variables.input（无此上限）。
+	v3InputMax = 256 * 1024
 )
 
 //go:embed agent_v3_profile.json
@@ -703,7 +706,7 @@ func availableToolList(tools agentV3Tools) []any {
 // variables / body
 // ---------------------------------------------------------------------------
 
-func renderAgentV3Variables(uid, deviceID, model, prompt, system string, now time.Time) map[string]any {
+func renderAgentV3Variables(uid, deviceID, model, prompt, raw, system string, now time.Time) map[string]any {
 	vars := make(map[string]any, len(agentV3Profile.Variables)+8)
 	for k, v := range agentV3Profile.Variables {
 		vars[k] = v
@@ -723,33 +726,18 @@ func renderAgentV3Variables(uid, deviceID, model, prompt, system string, now tim
 	} else {
 		vars["unique_user_id"] = uid
 	}
-	vars["raw_input"] = prompt
+	vars["raw_input"] = raw
 	vars["input"] = prompt
 	return vars
 }
 
-func clipHeadTail(text string, maxChars int) string {
-	runes := []rune(text)
-	if len(runes) <= maxChars {
-		return text
+// shortOf 返回 prompt 末尾至多 1000 个字符（user_input 超限时的短表单）。
+func shortOf(prompt string) string {
+	r := []rune(prompt)
+	if len(r) <= 1000 {
+		return prompt
 	}
-	room := maxChars - 12
-	if room < 2 {
-		room = 2
-	}
-	head := int(float64(room) * 0.35)
-	tail := room - head
-	if head < 0 {
-		head = 0
-	}
-	if tail < 0 {
-		tail = 0
-	}
-	from := len(runes) - tail
-	if from < head {
-		from = head
-	}
-	return string(runes[:head]) + "\n…\n" + string(runes[from:])
+	return string(r[len(r)-1000:])
 }
 
 // DeriveConversationID 由对话首条 user 文本（或显式 session）派生的稳定 UUID。
@@ -946,11 +934,6 @@ func BuildAgentV3Request(acct *auth.Auth, payload map[string]any, opts AgentV3Op
 	if now.IsZero() {
 		now = time.Now()
 	}
-	vars := renderAgentV3Variables(acct.UID, acct.DeviceID, baseModel, prompt, sysPrompt, now)
-	varsJSON, err := marshalNoEscape(vars)
-	if err != nil {
-		return nil, err
-	}
 	makeUI := func(shown string) map[string]any {
 		return map[string]any{
 			"id": randHex(12),
@@ -971,18 +954,17 @@ func BuildAgentV3Request(acct *auth.Auth, payload map[string]any, opts AgentV3Op
 		b, _ := marshalNoEscape(v)
 		return len(b)
 	}
-	if sizeOf(ui) > v3UIInputBudget {
-		totalChars := utf8.RuneCountInString(prompt)
-		chars := totalChars
-		if chars > v3UIShownChars {
-			chars = v3UIShownChars
-		}
-		for ; chars >= 512; chars = int(float64(chars) * 0.6) {
-			ui = makeUI(clipHeadTail(prompt, chars))
-			if sizeOf(ui) <= v3UIInputBudget {
-				break
-			}
-		}
+	// user_input JSON 超过上游 256 KiB 上限时只带末尾 1000 字符
+	// （text_content 与 query 同步），完整 prompt 只放 variables.input。
+	rawInput := prompt
+	if sizeOf(ui) > v3InputMax {
+		rawInput = shortOf(prompt)
+		ui = makeUI(rawInput)
+	}
+	vars := renderAgentV3Variables(acct.UID, acct.DeviceID, baseModel, prompt, rawInput, sysPrompt, now)
+	varsJSON, err := marshalNoEscape(vars)
+	if err != nil {
+		return nil, err
 	}
 	query := agentV3Str(ui["query"])
 	sessionID := randHex(12)

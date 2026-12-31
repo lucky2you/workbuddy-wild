@@ -473,7 +473,7 @@ func TestAgentV3RejectsImagesExplicitly(t *testing.T) {
 	}
 }
 
-func TestAgentV3ClipsUserInputUnderBudget(t *testing.T) {
+func TestAgentV3LongPromptUsesShortUserInput(t *testing.T) {
 	long := strings.Repeat("A", 1_200_000)
 	payload := map[string]any{
 		"model":    "glm-5.2",
@@ -489,13 +489,21 @@ func TestAgentV3ClipsUserInputUnderBudget(t *testing.T) {
 	}
 	ui := body["user_input"].(map[string]any)
 	uiJSON, _ := json.Marshal(ui)
-	if len(uiJSON) > v3UIInputBudget {
-		t.Fatalf("user_input JSON 大小=%d 超过预算 %d", len(uiJSON), v3UIInputBudget)
+	if len(uiJSON) > v3InputMax {
+		t.Fatalf("user_input JSON 大小=%d 超过上限 %d", len(uiJSON), v3InputMax)
 	}
 	msgs := ui["messages"].([]any)
 	shown := msgs[0].(map[string]any)["text_content"].(string)
-	if !strings.Contains(shown, "\n…\n") || !strings.HasPrefix(shown, "User: A") || !strings.HasSuffix(shown, "delegate.") {
-		t.Fatalf("裁剪后的 prompt 应保留头尾与省略标记: len=%d head=%.20q tail=%.20q", len(shown), shown, shown[max(0, len(shown)-20):])
+	if len([]rune(shown)) != 1000 || !strings.HasSuffix(shown, "delegate.") {
+		t.Fatalf("超限时 user_input 应只带末尾 1000 字符: len=%d tail=%.20q", len([]rune(shown)), shown[len(shown)-20:])
+	}
+	// query 与 text_content 同步为短表单
+	var qparts []any
+	if err := json.Unmarshal([]byte(ui["query"].(string)), &qparts); err != nil {
+		t.Fatal(err)
+	}
+	if qparts[0].(map[string]any)["data"].(map[string]any)["content"].(string) != shown {
+		t.Fatal("query 应与 text_content 同步为短表单")
 	}
 	if req.PromptChars < 1_100_000 {
 		t.Fatalf("PromptChars=%d 应记录完整长度", req.PromptChars)
@@ -505,8 +513,12 @@ func TestAgentV3ClipsUserInputUnderBudget(t *testing.T) {
 	if err := json.Unmarshal([]byte(rc["variables"].(string)), &vars); err != nil {
 		t.Fatal(err)
 	}
-	if len(vars["raw_input"].(string)) <= len(shown) || !strings.Contains(vars["raw_input"].(string), long) {
-		t.Fatal("render_context.variables 应保留完整 prompt")
+	// 完整 prompt 只放在 variables.input；raw_input 与 user_input 同为短表单
+	if !strings.Contains(vars["input"].(string), long) {
+		t.Fatal("variables.input 应保留完整 prompt")
+	}
+	if len([]rune(vars["raw_input"].(string))) != 1000 || !strings.HasSuffix(vars["raw_input"].(string), "delegate.") {
+		t.Fatal("超限时 raw_input 应与 user_input 同为末尾 1000 字符")
 	}
 }
 
