@@ -511,6 +511,7 @@ CoolHard  CoolSoft  CoolErr      Disabled
 
   两者都与账号/额度无关，`SOLOStreamError.Kind()` / `traework.Classify` 归为 `provider.ErrNotAccount`：**不冷却、不计 errCount**，非流式路径换下一个账号重试（流式路径只能记日志）。此前都落到 `ErrClient` → handler `NoteError` 累计 3 次就把**好账号**冷却 10 分钟（实测 2026-12-30 当天 7×`trae_task_unavailable` + 6×`turn_unfinished` 把 1642/2380 冻到 18:06，看起来就是「无缘无故被限流」）。
 - **不可用模型黑名单（v0.7.7+）**：上游明确回「当前模式不可用」的模型（TraeWork `{"code":4023,"message":"model X is unavailable for current mode"}`，`summary` 就是这种）按 `ErrBadModel` 处理（不冷却账号），同时 `handler.markModelUnavailable` 记 6h 并让 `fetchRuntimeModels` 过滤掉 —— `/v1/models` 与 `auto-*` 候选都看不到它，避免每次请求都先白试一遍（1 候选 × 最多 N 账号）。
+- **TraeWork 模型列表只保留 agent 可用项**：`traework.FetchModels` 读取上游 `config_info_list` 的 `usage` / `display_config.model_capability` / `is_custom_model`，只保留 `usage=chat_completion`、`model_capability=reasoning_model` 且非用户自定义的配置（缺失字段按兼容放行）；`summary`、`custom_model_*` 及用户自建 `chat_model`（如 lowercase `deepseek-v4-pro`）在源头剔除，不再出现在 `/v1/models` 与 `auto-*` 候选中。`AgentV3BaseModel` 仅把非真实 `-max` 后缀当作 extra_high 别名，`qwen3.8-max` 这类上游真实 config_name 原样发送。
 - **冷却账号仍参与签到**（以便恢复）；**Disabled 账号不参与签到**；签到到账（`ReenableIfCredits(remain>0)`）会同时清除账号级与模型级冷却
 - **重新登录恢复**：Disabled 只能由人工重登恢复——GUI `completeLogin` / `completeTraeLogin` 与 admin 登录成功后调用 `pool.Reenable(uid)`，清除 `disabled` / `reason` / `until` / `errCount` / `modelCool` 并落盘。面板上禁用账号卡片直接提供「重新登录」按钮（复用 `StartLoginFor`）。
 - 错误分类由 `upstream.Classify(status, body)` 决定

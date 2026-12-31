@@ -495,8 +495,11 @@ func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 		ConfigInfoList []struct {
 			ConfigName    string `json:"config_name"`
 			IsInvisible   bool   `json:"is_invisible_to_user"`
+			Usage         string `json:"usage"`
 			DisplayConfig struct {
-				DisplayName string `json:"display_name"`
+				DisplayName     string `json:"display_name"`
+				ModelCapability string `json:"model_capability"`
+				IsCustomModel   bool   `json:"is_custom_model"`
 			} `json:"display_config"`
 			DisplayContactConfig string `json:"display_contact_config"` // 内嵌 JSON 字符串，含倍率
 		} `json:"config_info_list"`
@@ -510,6 +513,20 @@ func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 	for _, cfg := range resp.ConfigInfoList {
 		name := strings.TrimSpace(cfg.ConfigName)
 		if name == "" || seen[name] || cfg.IsInvisible {
+			continue
+		}
+		// 过滤掉不能用于 agent 推理的配置：
+		//   - usage 必须是 chat_completion：上游还返回 summary（摘要）和
+		//     custom_model_*（自定义模型占位/路由项），发给 agent-v3 会报
+		//     4023 "unavailable for current mode" 或 3003 "all models failed"；
+		//   - model_capability 必须是 reasoning_model：用户自建的 chat_model
+		//     （如 lowercase deepseek-v4-pro）同样会 4023 "model config not found"；
+		//   - is_custom_model 为 user custom model，agent-v3 不支持。
+		// 缺失字段按未知处理（兼容旧响应/精简测试桩），明确给出非聊天/非推理
+		// 能力的配置一律剔除。
+		if (cfg.Usage != "" && cfg.Usage != "chat_completion") ||
+			(cfg.DisplayConfig.ModelCapability != "" && cfg.DisplayConfig.ModelCapability != "reasoning_model") ||
+			cfg.DisplayConfig.IsCustomModel {
 			continue
 		}
 		seen[name] = true

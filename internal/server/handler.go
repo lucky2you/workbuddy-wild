@@ -507,9 +507,15 @@ var workbuddyStaticModels = []provider.ModelInfo{
 	{ID: "deepseek-v4-pro", ContextWindow: 131072}, {ID: "deepseek-v4-flash", ContextWindow: 131072},
 }
 
+// traeworkStaticModels 是动态模型列表拉取失败时的兜底清单，只包含已确认
+// 可用于 agent 推理的常规聊天模型（usage=chat_completion、reasoning_model）；
+// 不含 hidden、custom_model_*、summary 等不可用于 agent 模式的配置。
 var traeworkStaticModels = []provider.ModelInfo{
-	{ID: "glm-5.2"}, {ID: "glm-5-turbo"}, {ID: "glm-5"}, {ID: "DeepSeek-V4-Pro"}, {ID: "DeepSeek-V4-Flash"},
-	{ID: "kimi-k2.6"}, {ID: "kimi-k2.7-code"}, {ID: "minimax-m3"}, {ID: "qwen3-coder"}, {ID: "Doubao-Seed-2.1-Pro"},
+	{ID: "Doubao-Seed-2.1-Turbo"}, {ID: "glm-5.2"}, {ID: "glm-5"},
+	{ID: "DeepSeek-V4-Flash-Official"}, {ID: "DeepSeek-V4-Flash"},
+	{ID: "DeepSeek-V4-Pro-Official"}, {ID: "DeepSeek-V4-Pro"},
+	{ID: "kimi-k3"}, {ID: "kimi-k2.7-code"}, {ID: "kimi-k2.6"},
+	{ID: "minimax-m3"}, {ID: "qwen3.8-max"}, {ID: "qwen-3.7-plus"},
 }
 
 // dynamicModelsCache 保留给旧测试/旧单平台语义；实际多平台缓存放在 Runtime 内。

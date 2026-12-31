@@ -190,6 +190,7 @@ func TestAgentV3EffortAndBaseModel(t *testing.T) {
 		"traework/glm-5.2":      "glm-5.2",
 		"traework/glm-5.2-max":  "glm-5.2",
 		"glm-5.2__max":          "glm-5.2",
+		"traework/qwen3.8-max":  "qwen3.8-max",
 		"workbuddy/DeepSeek-V4": "DeepSeek-V4",
 	} {
 		if got := AgentV3BaseModel(in); got != want {
@@ -550,10 +551,15 @@ func TestFetchModelsFiltersInvisible(t *testing.T) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"config_info_list":[
-			{"config_name":"glm-5.2","display_config":{"display_name":"GLM 5.2"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.2}}}"},
-			{"config_name":"glm-5-turbo","is_invisible_to_user":true,"display_config":{"display_name":"hidden"}},
-			{"config_name":"glm-5.2","display_config":{"display_name":"dup"}},
-			{"config_name":"Seed-2.1-Turbo","is_invisible_to_user":false,"display_config":{"display_name":"Seed"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0}}}"}
+			{"config_name":"glm-5.2","usage":"chat_completion","display_config":{"display_name":"GLM 5.2","model_capability":"reasoning_model"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0.2}}}"},
+			{"config_name":"glm-5-turbo","is_invisible_to_user":true,"usage":"chat_completion","display_config":{"display_name":"hidden","model_capability":"reasoning_model"}},
+			{"config_name":"glm-5.2","usage":"chat_completion","display_config":{"display_name":"dup","model_capability":"reasoning_model"}},
+			{"config_name":"Seed-2.1-Turbo","is_invisible_to_user":false,"usage":"chat_completion","display_config":{"display_name":"Seed","model_capability":"reasoning_model"},"display_contact_config":"{\"consumption_rate\":{\"data\":{\"rate\":0}}}"},
+			{"config_name":"summary","usage":"summary","display_config":{"display_name":"","model_capability":""}},
+			{"config_name":"custom_model_gemini","usage":"custom_model","display_config":{"display_name":"Gemini","model_capability":"reasoning_model","is_custom_model":false}},
+			{"config_name":"custom_model_doubao_1M","usage":"custom_model","display_config":{"display_name":"","model_capability":""}},
+			{"config_name":"deepseek-v4-pro","usage":"chat_completion","display_config":{"display_name":"deepseek-v4-pro","model_capability":"chat_model","is_custom_model":true}},
+			{"config_name":"qwen3.8-max","usage":"chat_completion","display_config":{"display_name":"Qwen3.8-Max","model_capability":"reasoning_model"}}
 		]}`))
 	}))
 	defer srv.Close()
@@ -567,7 +573,7 @@ func TestFetchModelsFiltersInvisible(t *testing.T) {
 	if !hit {
 		t.Fatal("未请求 models 端点")
 	}
-	if len(models) != 2 || models[0].ID != "glm-5.2" || models[1].ID != "Seed-2.1-Turbo" {
+	if len(models) != 3 || models[0].ID != "glm-5.2" || models[1].ID != "Seed-2.1-Turbo" || models[2].ID != "qwen3.8-max" {
 		t.Fatalf("models=%+v", models)
 	}
 	if models[1].CreditMultiplier == nil || *models[1].CreditMultiplier != 0 {

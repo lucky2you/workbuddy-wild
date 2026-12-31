@@ -82,10 +82,10 @@ func TestFetchModelsPropagatesCreditMultiplier(t *testing.T) {
 	dccZero := `{\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0}}}`
 	dcc2 := `{\"activity_discount\":{\"enable\":true,\"data\":{\"current\":{\"before_consumption_rate\":0.4,\"consumption_rate\":0.2,\"discount\":50}}},\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0.2}}}`
 	body := fmt.Sprintf(`{"config_info_list":[
-		{"config_name":"glm-5.2","display_config":{"display_name":"GLM-5.2","fee_model_level":2},"display_contact_config":"%s"},
-		{"config_name":"free-model","display_config":{"display_name":"free"},"display_contact_config":"%s"},
-		{"config_name":"Doubao-Seed-2.1-Turbo","display_config":{"display_name":"Seed-2.1-Turbo"},"display_contact_config":"%s"},
-		{"config_name":"custom_model_1M","display_config":{"display_name":"custom"},"display_contact_config":"{}"}
+		{"config_name":"glm-5.2","usage":"chat_completion","display_config":{"display_name":"GLM-5.2","model_capability":"reasoning_model","fee_model_level":2},"display_contact_config":"%s"},
+		{"config_name":"free-model","usage":"chat_completion","display_config":{"display_name":"free","model_capability":"reasoning_model"},"display_contact_config":"%s"},
+		{"config_name":"Doubao-Seed-2.1-Turbo","usage":"chat_completion","display_config":{"display_name":"Seed-2.1-Turbo","model_capability":"reasoning_model"},"display_contact_config":"%s"},
+		{"config_name":"no-rate-model","usage":"chat_completion","display_config":{"display_name":"no rate","model_capability":"reasoning_model"},"display_contact_config":"{}"}
 	]}`, dcc1, dccZero, dcc2)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +115,7 @@ func TestFetchModelsPropagatesCreditMultiplier(t *testing.T) {
 	assertMult(t, "glm-5.2", byID["glm-5.2"].CreditMultiplier, fptr(0.78))
 	assertMult(t, "free-model", byID["free-model"].CreditMultiplier, fptr(0)) // ★ 真 0，不是 nil
 	assertMult(t, "Doubao-Seed-2.1-Turbo", byID["Doubao-Seed-2.1-Turbo"].CreditMultiplier, fptr(0.2))
-	assertMult(t, "custom_model_1M", byID["custom_model_1M"].CreditMultiplier, nil) // 未知
+	assertMult(t, "no-rate-model", byID["no-rate-model"].CreditMultiplier, nil) // 未知
 	// 回归：原有字段不能被破坏
 	if byID["glm-5.2"].Name != "GLM-5.2" {
 		t.Errorf("display_name 丢失: %+v", byID["glm-5.2"])

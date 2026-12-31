@@ -870,10 +870,12 @@ func AgentV3BaseModel(model string) string {
 		}
 	}
 	lm := strings.ToLower(m)
-	if strings.HasSuffix(lm, "-max") {
-		m = m[:len(m)-len("-max")]
-	} else if strings.HasSuffix(lm, "__max") {
+	if strings.HasSuffix(lm, "__max") {
 		m = m[:len(m)-len("__max")]
+	} else if strings.HasSuffix(lm, "-max") && lm != "qwen3.8-max" {
+		// qwen3.8-max 是上游真实 config_name（结尾自带 -max），不能剥成 qwen3.8；
+		// 其它 -max 是客户端请求 extra_high 推理档位的别名后缀。
+		m = m[:len(m)-len("-max")]
 	}
 	return strings.TrimSpace(m)
 }
