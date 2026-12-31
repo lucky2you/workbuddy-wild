@@ -157,12 +157,16 @@ button, input, select, textarea, label, a,
 .acct-status.warn { color: var(--warn); }
 .acct-status.err { color: var(--err); }
 .acct-row2 .btn.relogin { flex: none; padding: 1px 7px; font-size: 11px; color: var(--accent2); border-color: #cfe0fb; }
+.acct-row2 .btn.relogin.pause { color: var(--err); border-color: #f0c9c9; }
+.acct-row2 .btn.relogin.resume { color: var(--ok); border-color: #b7e4c7; }
+.acct.paused { opacity: 0.72; }
 
 /* 「正在调用」徽标 */
 .live-badge {
   flex: none; display: inline-flex; align-items: center; gap: 4px;
   font-size: 10px; font-weight: 600; color: #fff; background: var(--live);
   border-radius: 999px; padding: 1px 7px 1px 5px;
+  max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .live-badge .dot {
   width: 6px; height: 6px; border-radius: 50%; background: #fff;
@@ -173,6 +177,9 @@ button, input, select, textarea, label, a,
 .used-badge {
   flex: none; font-size: 10px; color: var(--muted);
   border: 1px solid var(--border); border-radius: 999px; padding: 0 6px;
+}
+.caller-badge {
+  max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
 .icon-del {

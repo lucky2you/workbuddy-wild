@@ -96,6 +96,9 @@ type Status struct {
 	Until    time.Time `json:"until,omitempty"`
 	Reason   string    `json:"reason,omitempty"`
 	Disabled bool      `json:"disabled"`
+	// Paused 人工临时停用（与 Disabled 的 session 失效不同）：
+	// 不删凭证、不退出登录，只停止选号调度；可随时恢复。
+	Paused   bool      `json:"paused"`
 	ErrCount int       `json:"err_count,omitempty"`
 	// RateHits 连续被上游限流（429 / 4011）的次数，成功一次即清零。
 	// 只作统计与「最近是否被限流」判断（见 RateHitDecay），不参与冷却时长计算。
@@ -113,6 +116,8 @@ type Status struct {
 
 	// LastUsedAt 最近一次被挑选调用的时间（含成功与失败），零值 = 从未调用。
 	LastUsedAt time.Time `json:"last_used_at,omitempty"`
+	// LastCaller 最近一次调用的会话标识（body user 或 X-Session-Id；空 = 未标识）。
+	LastCaller string `json:"last_caller,omitempty"`
 	// LastCallCredits 最后一次调用前的积分快照（供面板显示消耗量）。
 	LastCallCredits int64 `json:"last_call_credits,omitempty"`
 }
@@ -121,6 +126,7 @@ type entry struct {
 	a          *auth.Auth
 	credits    int64
 	disabled   bool
+	paused     bool
 	reason     string
 	until      time.Time
 	errCount   int
@@ -134,11 +140,12 @@ type entry struct {
 	lastCheckinMsg string
 
 	lastUsedAt      time.Time // 最近一次被挑选调用的时间
+	lastCaller      string    // 最近一次调用的会话标识
 	lastCallCredits int64     // 调用时的积分快照
 }
 
 func (e *entry) healthy(now time.Time) bool {
-	if e.disabled {
+	if e.disabled || e.paused {
 		return false
 	}
 	if !e.until.IsZero() && now.Before(e.until) {
@@ -201,6 +208,7 @@ func (s Status) RecentlyLimited(now time.Time) bool {
 type accountState struct {
 	Credits        int64     `json:"credits"`
 	Disabled       bool      `json:"disabled"`
+	Paused         bool      `json:"paused,omitempty"`
 	Reason         string    `json:"reason,omitempty"`
 	Until          time.Time `json:"until,omitempty"`
 	RateHits       int       `json:"rate_hits,omitempty"`
@@ -212,6 +220,7 @@ type accountState struct {
 	ModelCooling map[string]ModelCool `json:"model_cooling,omitempty"`
 
 	LastUsedAt      time.Time `json:"last_used_at,omitempty"`
+	LastCaller      string    `json:"last_caller,omitempty"`
 	LastCallCredits int64     `json:"last_call_credits,omitempty"`
 }
 
@@ -367,7 +376,7 @@ func (p *Pool) TimeUntilHealthy(tried map[string]bool, model string) time.Durati
 	var best time.Duration
 	hasLive := false
 	for uid, e := range p.byUID {
-		if (tried != nil && tried[uid]) || e.disabled {
+		if (tried != nil && tried[uid]) || e.disabled || e.paused {
 			continue
 		}
 		hasLive = true
@@ -462,6 +471,12 @@ func (p *Pool) pickRoundRobinLocked(cands []*entry) *auth.Auth {
 // NotifyUsed 记录一次实际调用（策略为轮询时推进游标）。
 // 调用方在请求发出前调用；此时 lastUsedAt 即"正在调用"的时间戳。
 func (p *Pool) NotifyUsed(uid string) {
+	p.NotifyUsedBy(uid, "")
+}
+
+// NotifyUsedBy 记录一次实际调用及调用者标识（会话 ID），供面板展示
+// 「当前账号被谁调用」。调用方在请求发出前调用。
+func (p *Pool) NotifyUsedBy(uid, caller string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
@@ -469,6 +484,7 @@ func (p *Pool) NotifyUsed(uid string) {
 		return
 	}
 	e.lastUsedAt = time.Now()
+	e.lastCaller = strings.TrimSpace(caller)
 	e.lastCallCredits = e.credits
 	if p.strategy == StrategyRoundRobin {
 		p.rrLast = uid
@@ -571,6 +587,20 @@ func (p *Pool) ModelCooling(uid, model string) bool {
 	}
 	mc, ok := e.modelCool[model]
 	return ok && time.Now().Before(mc.Until)
+}
+
+// SetPaused 人工临时停用/恢复账号：只影响调度（不参与选号、签到、保活），
+// 不删除 auth 凭证、不退出登录；状态写入 state.json，重启后保持。
+func (p *Pool) SetPaused(uid string, paused bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return false
+	}
+	e.paused = paused
+	p.saveLocked()
+	return true
 }
 
 // Disable 永久禁用（session 死亡），需人工重登后手工恢复或文件替换。
@@ -718,6 +748,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Until:           e.until,
 		Reason:          e.reason,
 		Disabled:        e.disabled,
+		Paused:          e.paused,
 		ErrCount:        e.errCount,
 		RateHits:        e.rateHits,
 		LastRateAt:      e.lastRateAt,
@@ -726,6 +757,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		LastCheckinMsg:  e.lastCheckinMsg,
 		ModelCooling:    mc,
 		LastUsedAt:      e.lastUsedAt,
+		LastCaller:      e.lastCaller,
 		LastCallCredits: e.lastCallCredits,
 	}
 }
@@ -748,6 +780,7 @@ func (p *Pool) load() {
 			a:              &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
 			credits:        s.Credits,
 			disabled:       s.Disabled,
+			paused:         s.Paused,
 			reason:         s.Reason,
 			until:          s.Until,
 			rateHits:       s.RateHits,
@@ -759,6 +792,7 @@ func (p *Pool) load() {
 			modelCool: s.ModelCooling,
 
 			lastUsedAt:      s.LastUsedAt,
+			lastCaller:      s.LastCaller,
 			lastCallCredits: s.LastCallCredits,
 		}
 	}
@@ -784,6 +818,7 @@ func (p *Pool) saveLocked() {
 		sf.Accounts[uid] = accountState{
 			Credits:        e.credits,
 			Disabled:       e.disabled,
+			Paused:         e.paused,
 			Reason:         e.reason,
 			Until:          e.until,
 			RateHits:       e.rateHits,
@@ -795,6 +830,7 @@ func (p *Pool) saveLocked() {
 			ModelCooling: mc,
 
 			LastUsedAt:      e.lastUsedAt,
+			LastCaller:      e.lastCaller,
 			LastCallCredits: e.lastCallCredits,
 		}
 	}

@@ -81,6 +81,7 @@
   /* ---------- 渲染账号列表 ---------- */
   function statusBadge(a) {
     if (a.disabled) return '<span class="badge off">已禁用</span>';
+    if (a.paused) return '<span class="badge off" title="临时停用：不参与调度，凭证保留">已停用</span>';
     if (a.cooling) {
       var until = fmtTime(a.until);
       return '<span class="badge cool" title="' + esc(a.reason) + '">冷却中' + (until ? ' 至 ' + until : '') + '</span>';
@@ -96,7 +97,7 @@
       return html;
     }
     html += '<table class="acc-table"><thead><tr>' +
-      '<th>昵称</th><th>UID</th><th>积分</th><th>状态</th><th>最近签到</th><th></th>' +
+      '<th>昵称</th><th>UID</th><th>积分</th><th>状态</th><th>调用者</th><th>最近签到</th><th></th>' +
       '</tr></thead><tbody>';
     list.forEach(function (a) {
       var nick = a.nickname || '（无昵称）';
@@ -104,14 +105,27 @@
         ? (a.last_checkin_ok ? '✓ ' : '✗ ') + fmtTime(a.last_checkin_at)
         : '—';
       var msg = a.last_checkin_msg ? ' title="' + esc(a.last_checkin_msg) + '"' : '';
+      var callers = (a.callers || []).slice();
+      var callerTitle = callers.length ? '绑定会话: ' + callers.join(', ') : '';
+      if (a.last_caller) callerTitle += (callerTitle ? '\n' : '') + '最近调用: ' + a.last_caller;
+      var callerText = callers.length
+        ? callers.map(esc).join('<br>')
+        : (a.last_caller ? '<span title="最近调用">' + esc(a.last_caller) + '</span>' : '—');
+      var pauseBtn = a.disabled ? '' :
+        '<button class="btn btn-mini ' + (a.paused ? 'btn-success' : 'btn-danger') + '"' +
+          ' data-pause-kind="' + esc(kind) + '" data-pause-uid="' + esc(a.uid) + '"' +
+          ' data-pause-next="' + (a.paused ? 'false' : 'true') + '"' +
+          ' data-pause-nick="' + esc(nick) + '">' + (a.paused ? '恢复' : '停用') + '</button> ';
       html += '<tr>' +
         '<td>' + esc(nick) + '</td>' +
         '<td class="mono">' + esc(a.uid) + '</td>' +
         '<td class="credits">' + (a.credits || 0) + '</td>' +
         '<td>' + statusBadge(a) + '</td>' +
+        '<td class="mono"' + (callerTitle ? ' title="' + esc(callerTitle) + '"' : '') + '>' + callerText + '</td>' +
         '<td class="mono"' + msg + '>' + lastCheckin + '</td>' +
-        '<td style="text-align:right">' +
-          '<button class="btn btn-danger" data-del-kind="' + esc(kind) + '" data-del-uid="' + esc(a.uid) + '" data-del-nick="' + esc(nick) + '">删除</button>' +
+        '<td style="text-align:right;white-space:nowrap">' +
+          pauseBtn +
+          '<button class="btn btn-danger btn-mini" data-del-kind="' + esc(kind) + '" data-del-uid="' + esc(a.uid) + '" data-del-nick="' + esc(nick) + '">删除</button>' +
         '</td>' +
       '</tr>';
     });
@@ -126,12 +140,32 @@
 
     $('n-wb').textContent = wb.length;
     $('n-tr').textContent = tr.length;
-    $('n-healthy').textContent = all.filter(function (a) { return !a.disabled && !a.cooling; }).length;
+    $('n-healthy').textContent = all.filter(function (a) { return !a.disabled && !a.paused && !a.cooling; }).length;
     $('n-credits').textContent = all.reduce(function (s, a) { return s + (a.credits || 0); }, 0);
 
     var box = $('accounts');
     var html = renderGroup('WorkBuddy', 'workbuddy', wb) + renderGroup('TraeWork', 'traework', tr);
     box.innerHTML = html;
+
+    // 绑定停用/恢复按钮
+    box.querySelectorAll('[data-pause-uid]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var kind = btn.getAttribute('data-pause-kind');
+        var uid = btn.getAttribute('data-pause-uid');
+        var nick = btn.getAttribute('data-pause-nick');
+        var paused = btn.getAttribute('data-pause-next') === 'true';
+        btn.disabled = true;
+        api('/accounts/pause', { kind: kind, uid: uid, paused: paused }).then(function (r) {
+          if (r.ok) {
+            toast((paused ? '已停用「' : '已恢复「') + nick + '」', 'ok');
+            load();
+          } else {
+            btn.disabled = false;
+            toast(r.error || '操作失败', 'err');
+          }
+        });
+      });
+    });
 
     // 绑定删除按钮
     box.querySelectorAll('[data-del-uid]').forEach(function (btn) {

@@ -441,3 +441,52 @@ func TestRecordCheckinAndRemove(t *testing.T) {
 		t.Error("account should be removed")
 	}
 }
+
+func TestPausedSkipsPickAndPersists(t *testing.T) {
+	fp := filepath.Join(t.TempDir(), "state.json")
+	p := New(fp)
+	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{UID: "u2"})
+	p.SetCredits("u1", 1000)
+	p.SetCredits("u2", 10)
+	if !p.SetPaused("u1", true) {
+		t.Fatal("SetPaused u1 failed")
+	}
+	if got := p.Pick(); got == nil || got.UID != "u2" {
+		t.Fatalf("pick=%+v want u2（u1 停用应跳过）", got)
+	}
+	if st, _ := p.Status("u1"); !st.Paused {
+		t.Fatalf("u1 应标记 paused: %+v", st)
+	}
+
+	// 重启后从 state.json 恢复 paused；加回凭证不应清除停用标记
+	p2 := New(fp)
+	p2.Add(&auth.Auth{UID: "u1"})
+	p2.Add(&auth.Auth{UID: "u2"})
+	p2.SetCredits("u1", 1000)
+	p2.SetCredits("u2", 10)
+	if got := p2.Pick(); got == nil || got.UID != "u2" {
+		t.Fatalf("重启后 pick=%+v want u2", got)
+	}
+
+	p2.SetPaused("u1", false)
+	if got := p2.Pick(); got == nil || got.UID != "u1" {
+		t.Fatalf("恢复后 pick=%+v want u1", got)
+	}
+}
+
+func TestNotifyUsedByRecordsCaller(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.NotifyUsedBy("u1", "sess-abc")
+	st, ok := p.Status("u1")
+	if !ok {
+		t.Fatal("u1 missing")
+	}
+	if st.LastCaller != "sess-abc" {
+		t.Fatalf("LastCaller=%q want sess-abc", st.LastCaller)
+	}
+	if st.LastUsedAt.IsZero() {
+		t.Fatal("LastUsedAt not recorded")
+	}
+}

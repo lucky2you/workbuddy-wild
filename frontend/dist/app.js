@@ -116,9 +116,10 @@ function renderAccounts() {
   if (!state || !state.accounts) return;
   renderTotal();
 
-  // 排序：正在调用 > 最近用过 > 其余（按积分降序），让活跃账号浮到顶部。
+  // 排序：正在调用 > 最近用过 > 其余（按积分降序），让活跃账号浮到顶部；停用的沉底。
   const accts = state.accounts.slice().sort((a, b) => {
     if (a.in_use !== b.in_use) return a.in_use ? -1 : 1;
+    if (!!a.paused !== !!b.paused) return a.paused ? 1 : -1;
     const au = a.last_used_at ? 1 : 0, bu = b.last_used_at ? 1 : 0;
     if (au !== bu) return bu - au;
     return (b.credits || 0) - (a.credits || 0);
@@ -130,10 +131,17 @@ function renderAccounts() {
     const group = a.group || "workbuddy";
     const icon = group === "traework" ? "T" : "W";
     const iconCls = group === "traework" ? "icon-trae" : "icon-wb";
+    const callers = Array.isArray(a.callers) ? a.callers : [];
+    const activeCaller = a.last_caller || "";
+    const callerTip = callers.length
+      ? `绑定会话：${callers.join(", ")}` + (activeCaller ? `\n最近调用：${activeCaller}` : "")
+      : (activeCaller ? `最近调用：${activeCaller}` : "");
     const live = a.in_use
-      ? `<span class="live-badge"><span class="dot"></span>调用中</span>`
-      : (a.last_used_at ? `<span class="used-badge" title="最近调用 ${esc(a.last_used_at)}">最近用过</span>` : "");
-    return `<div class="acct${a.in_use ? " in-use" : ""}">
+      ? `<span class="live-badge" title="${esc(callerTip || "当前正在调用")}"><span class="dot"></span>${activeCaller ? esc(shortCaller(activeCaller, 14)) : "调用中"}</span>`
+      : (callers.length
+        ? `<span class="used-badge caller-badge" title="${esc("绑定会话：" + callers.join(", "))}">${esc(shortCaller(callers[0], 12))}${callers.length > 1 ? " +" + (callers.length - 1) : ""}</span>`
+        : (a.last_used_at ? `<span class="used-badge" title="${esc("最近调用" + (a.last_caller ? "者：" + a.last_caller : "：" + a.last_used_at))}">最近用过</span>` : ""));
+    return `<div class="acct${a.in_use ? " in-use" : ""}${a.paused ? " paused" : ""}">
       <div class="acct-row1">
         <span class="acct-icon ${iconCls}" title="${group === "traework" ? "TraeWork" : "WorkBuddy"}">${icon}</span>
         <span class="acct-name" title="${esc(name)}">${esc(name)}</span>
@@ -144,9 +152,12 @@ function renderAccounts() {
         <span class="acct-status ${status.cls}">${esc(status.txt)}</span>
         ${a.disabled
           ? `<button class="btn small relogin" data-action="relogin" data-uid="${esc(a.uid)}" title="重新登录此账号">重新登录</button>`
-          : `<button class="icon-checkin" data-action="checkin" data-uid="${esc(a.uid)}" title="单独签到此账号">
+          : (!a.paused ? `<button class="icon-checkin" data-action="checkin" data-uid="${esc(a.uid)}" title="单独签到此账号">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
-        </button>`}
+        </button>` : "")}
+        ${!a.disabled
+          ? `<button class="btn small relogin ${a.paused ? "resume" : "pause"}" data-action="${a.paused ? "resume" : "pause"}" data-uid="${esc(a.uid)}" title="${a.paused ? "恢复启用此账号" : "临时停用此账号（保留凭证，不退出登录）"}">${a.paused ? "恢复" : "停用"}</button>`
+          : ""}
         <button class="icon-del" data-action="remove" data-uid="${esc(a.uid)}" title="删除账号">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
         </button>
@@ -220,8 +231,16 @@ function renderSplit(accts) {
   }
 }
 
+function shortCaller(s, max) {
+  s = String(s || "").trim();
+  if (!s) return "";
+  max = max || 16;
+  return s.length > max ? s.slice(0, max) + "…" : s;
+}
+
 function accountStatus(a) {
   if (a.disabled) return { cls: "err", txt: "已禁用（session 失效，需重新登录）" };
+  if (a.paused) return { cls: "warn", txt: "已停用（不参与调度，凭证保留）" };
   if (a.cooling) {
     const until = a.until ? ` 至 ${a.until}` : "";
     return { cls: "warn", txt: `冷却中（${a.reason || "余额不足"}${until}）` };
@@ -496,6 +515,19 @@ function bind() {
     }
     if (action === "checkin") {
       checkinOne(uid, btn);
+      return;
+    }
+    if (action === "pause" || action === "resume") {
+      const paused = action === "pause";
+      if (btn.disabled) return;
+      btn.disabled = true;
+      Go.SetAccountPaused(uid, paused).then(() => {
+        toast(`${accountLabel(uid)} 已${paused ? "停用" : "恢复"}`);
+        load();
+      }).catch((err) => {
+        btn.disabled = false;
+        toast("操作失败：" + (err && err.message ? err.message : err));
+      });
       return;
     }
     if (action === "remove") {

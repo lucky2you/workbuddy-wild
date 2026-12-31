@@ -126,7 +126,8 @@ func main() {
 				provider.WorkBuddy: wbPool,
 				provider.TraeWork:  trPool,
 			},
-			Token: cfg.APIKey,
+			Sessions: h.SessionsFor,
+			Token:    cfg.APIKey,
 		})
 		adminH.Register(h.Mux())
 		log.Printf("管理面板已启用：http://<NAS_IP>%s/admin/  （鉴权=%v）", cfg.Listen.Addr(), cfg.APIKey != "")

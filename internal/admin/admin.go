@@ -50,6 +50,8 @@ type Config struct {
 	Region  string // workbuddy 账号按此区域过滤
 	// Pools 按平台索引，用于列表与重新加载。
 	Pools map[provider.Kind]*pool.Pool
+	// Sessions 可选：返回某账号当前绑定的会话列表（用于展示「被谁调用」）。
+	Sessions func(kind provider.Kind, uid string) []string
 	// Token 面板鉴权用；为空则不鉴权（仅限内网）。
 	Token string
 }
@@ -94,6 +96,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/api/login/traework/start", h.apiTwStart)
 	mux.HandleFunc("POST /admin/api/login/traework/poll", h.apiTwPoll)
 	mux.HandleFunc("POST /admin/api/accounts/delete", h.apiDelete)
+	mux.HandleFunc("POST /admin/api/accounts/pause", h.apiPause)
 	mux.HandleFunc("POST /admin/api/accounts/reload", h.apiReload)
 	mux.HandleFunc("POST /admin/api/accounts/checkin", h.apiCheckin)
 }
@@ -166,11 +169,23 @@ func (h *Handler) apiState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	accounts := map[string]any{}
+	type accountRow struct {
+		pool.Status
+		Callers []string `json:"callers,omitempty"`
+	}
 	for kind, p := range h.cfg.Pools {
 		if p == nil {
 			continue
 		}
-		accounts[kind.String()] = p.List()
+		rows := make([]accountRow, 0)
+		for _, st := range p.List() {
+			row := accountRow{Status: st}
+			if h.cfg.Sessions != nil {
+				row.Callers = h.cfg.Sessions(kind, st.UID)
+			}
+			rows = append(rows, row)
+		}
+		accounts[kind.String()] = rows
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
@@ -368,6 +383,31 @@ func (h *Handler) apiDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("[admin] 删除账号 kind=%s uid=%s file=%s", req.Kind, req.UID, removed)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed})
+}
+
+// apiPause 临时停用/恢复账号：只改 pool 状态，不删除 auth 凭证、不退出登录。
+func (h *Handler) apiPause(w http.ResponseWriter, r *http.Request) {
+	if !h.guard(w, r) {
+		return
+	}
+	var req struct {
+		Kind   string `json:"kind"`
+		UID    string `json:"uid"`
+		Paused bool   `json:"paused"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	kind := provider.Kind(req.Kind)
+	p := h.cfg.Pools[kind]
+	if p == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "未知平台: " + req.Kind})
+		return
+	}
+	if !p.SetPaused(req.UID, req.Paused) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "未知账号: " + req.UID})
+		return
+	}
+	log.Printf("[admin] 账号状态 kind=%s uid=%s paused=%t（凭证保留）", req.Kind, req.UID, req.Paused)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "paused": req.Paused})
 }
 
 // apiReload 重新读取 auth 目录并同步进 pool（不用重启容器）。

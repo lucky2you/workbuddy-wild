@@ -2008,6 +2008,61 @@ func TestSessionLeastSessionsSpreadsAcrossAccounts(t *testing.T) {
 	}
 }
 
+// ---- 调用者展示：SessionsFor / LastCaller ----
+
+func TestCallerTrackingAndPausedSkip(t *testing.T) {
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) { return 200, sseOK, true })
+	p := testPoolWith(
+		&auth.Auth{UID: "a1", AccessToken: "ta1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "a2", AccessToken: "ta2", ExpiresAt: 9999999999},
+	)
+	h := NewHandler(Config{Pool: p, Upstream: up, MaxRotate: 1})
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"workbuddy/glm-5.2","user":"sess-xyz","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	// 找出实际被选中的账号
+	var used string
+	for _, uid := range []string{"a1", "a2"} {
+		if cs := h.SessionsFor(provider.WorkBuddy, uid); len(cs) == 1 && cs[0] == "sess-xyz" {
+			used = uid
+		}
+	}
+	if used == "" {
+		t.Fatal("SessionsFor 应返回绑定的会话 sess-xyz")
+	}
+	st, _ := p.Status(used)
+	if st.LastCaller != "sess-xyz" {
+		t.Fatalf("LastCaller=%q want sess-xyz", st.LastCaller)
+	}
+
+	// 停用该账号后不得再选它（即使它是唯一有绑定的）
+	p.SetPaused(used, true)
+	other := "a1"
+	if used == "a1" {
+		other = "a2"
+	}
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"workbuddy/glm-5.2","user":"sess-xyz","messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+		}
+	}
+	if st2, _ := p.Status(other); st2.LastCaller != "sess-xyz" {
+		t.Fatalf("停用账号后应改用 %s，其 LastCaller=%q", other, st2.LastCaller)
+	}
+	if cs := h.SessionsFor(provider.WorkBuddy, other); len(cs) != 1 || cs[0] != "sess-xyz" {
+		t.Fatalf("会话应改绑到 %s，实际 %v", other, cs)
+	}
+}
+
 // ---- 模型 ID 不存在：不得拖累账号池 ----
 //
 // 回归背景（真实事故）：上游按「模型 ID」精确匹配且区分大小写。

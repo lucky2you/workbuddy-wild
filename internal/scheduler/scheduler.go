@@ -332,6 +332,14 @@ func (s *Scheduler) runDueRetries(now time.Time) {
 			s.clearRetry(uid) // 账号已被删除
 			continue
 		}
+		if st, ok := s.cfg.Pool.Status(uid); ok && (st.Disabled || st.Paused) {
+			reason := "paused"
+			if st.Disabled {
+				reason = "disabled"
+			}
+			log.Printf("checkin retry skip platform=%s uid=%s reason=%s", name, uid, reason)
+			continue
+		}
 		r := s.checkinOne(uid)
 		if r.OK {
 			s.clearRetry(uid) // 成功，不再重试
@@ -412,6 +420,10 @@ func (s *Scheduler) RunCheckinNow() {
 			log.Printf("checkin skip platform=%s uid=%s reason=disabled", name, st.UID)
 			continue
 		}
+		if st.Paused {
+			log.Printf("checkin skip platform=%s uid=%s reason=paused", name, st.UID)
+			continue
+		}
 		r := s.checkinOne(st.UID)
 		log.Printf("checkin result platform=%s uid=%s ok=%t msg=%s remain=%d has_remain=%t", name, st.UID, r.OK, r.Msg, r.Remain, r.HasRemain)
 	}
@@ -426,6 +438,9 @@ func (s *Scheduler) CheckinAccount(uid string) (CheckinResult, error) {
 	}
 	if st.Disabled {
 		return CheckinResult{}, fmt.Errorf("account %s disabled", uid)
+	}
+	if st.Paused {
+		return CheckinResult{}, fmt.Errorf("account %s paused", uid)
 	}
 	return s.checkinOne(uid), nil
 }
@@ -691,6 +706,10 @@ func (s *Scheduler) RunKeepaliveNow() {
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled {
 			log.Printf("refresh skip platform=%s uid=%s reason=disabled", name, st.UID)
+			continue
+		}
+		if st.Paused {
+			log.Printf("refresh skip platform=%s uid=%s reason=paused", name, st.UID)
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)

@@ -123,6 +123,24 @@ func (h *Handler) boundAccount(user string, kind provider.Kind) string {
 	return byKind[kind]
 }
 
+// SessionsFor 返回当前在该平台绑定到指定账号的会话标识列表（排序稳定）。
+// 供面板展示「当前账号被谁调用/绑定」。
+func (h *Handler) SessionsFor(kind provider.Kind, uid string) []string {
+	if h == nil || uid == "" {
+		return nil
+	}
+	h.sessMu.RLock()
+	defer h.sessMu.RUnlock()
+	var out []string
+	for user, byKind := range h.sessBind {
+		if byKind[kind] == uid {
+			out = append(out, user)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // accountHealthy 判断账号是否可选（未禁用、未冷却，且指定模型在该账号上未冷却）。
 func accountHealthy(p *pool.Pool, uid, model string) bool {
 	if uid == "" {
@@ -132,7 +150,7 @@ func accountHealthy(p *pool.Pool, uid, model string) bool {
 	if !ok {
 		return false
 	}
-	if st.Disabled || st.Cooling {
+	if st.Disabled || st.Paused || st.Cooling {
 		return false
 	}
 	return !p.ModelCooling(uid, model)
@@ -271,6 +289,8 @@ func (h *Handler) logNoHealthy(rt *Runtime, model string) {
 		switch {
 		case st.Disabled:
 			parts = append(parts, st.UID+"=disabled")
+		case st.Paused:
+			parts = append(parts, st.UID+"=paused")
 		case st.Cooling:
 			parts = append(parts, fmt.Sprintf("%s=cooling[%s] until %s",
 				st.UID, st.Reason, st.Until.Format("15:04:05")))
@@ -294,7 +314,7 @@ func (h *Handler) anyRuntimeHealthyExcept(exclude provider.Kind) bool {
 			continue
 		}
 		for _, st := range rt.Pool.List() {
-			if !st.Disabled && !st.Cooling && st.Credits > 0 {
+			if !st.Disabled && !st.Paused && !st.Cooling && st.Credits > 0 {
 				return true
 			}
 		}
@@ -351,7 +371,7 @@ func (h *Handler) pickLeastSessions(rt *Runtime, user, model string, tried map[s
 	now := time.Now()
 	var healthy []pool.Status
 	for _, st := range rt.Pool.List() {
-		if tried[st.UID] || st.Disabled || st.Cooling || st.Credits <= 0 {
+		if tried[st.UID] || st.Disabled || st.Paused || st.Cooling || st.Credits <= 0 {
 			continue
 		}
 		if rt.Pool.ModelCooling(st.UID, model) {
@@ -769,8 +789,8 @@ attemptsLoop:
 			// 以及该请求是否命中会话绑定（bound）。用于排查"多发会话为何共用一个账号"。
 			log.Printf("chat pick session=%q platform=%s uid=%s bound=%t try=%d", sessionID, rt.Kind, acct.UID, h.boundAccount(sessionID, rt.Kind) == acct.UID, i)
 			tried[acct.UID] = true
-			// 标记"正在调用"：记录本次调用账号与时间戳，供面板高亮显示。
-			rt.Pool.NotifyUsed(acct.UID)
+			// 标记"正在调用"：记录本次调用账号、时间戳与调用者，供面板高亮显示。
+			rt.Pool.NotifyUsedBy(acct.UID, sessionID)
 			if acct.NeedsRefresh(h.cfg.RefreshSkew) {
 				log.Printf("refresh start platform=%s uid=%s reason=request", rt.Kind, acct.UID)
 				if err := rt.Upstream.RefreshToken(acct); err != nil {

@@ -1014,6 +1014,7 @@ POST /admin/api/login/workbuddy/poll          WorkBuddy 登录轮询
 POST /admin/api/login/traework/start          TraeWork 登录发起
 POST /admin/api/login/traework/poll           TraeWork 登录轮询
 POST /admin/api/accounts/delete               删除账号
+POST /admin/api/accounts/pause                临时停用/恢复账号（不删凭证、不退出登录）
 POST /admin/api/accounts/reload               免重启重载账号
 POST /admin/api/accounts/checkin              手动签到
 ```
@@ -1508,6 +1509,7 @@ type stateFile struct {
 type accountState struct {
     Credits         int64     `json:"credits"`
     Disabled        bool      `json:"disabled"`
+    Paused          bool      `json:"paused,omitempty"` // 人工临时停用：跳过选号/签到/保活，不删凭证
     Reason          string    `json:"reason,omitempty"`
     Until           time.Time `json:"until,omitempty"`   // 冷却截止时间（冷却结束自动恢复正常）
     RateHits        int       `json:"rate_hits,omitempty"`   // 连续被限流次数（仅统计/排序；成功或显式冷却即清零）
@@ -1517,6 +1519,7 @@ type accountState struct {
     LastCheckinMsg  string    `json:"last_checkin_msg,omitempty"`
     ModelCooling    map[string]ModelCool `json:"model_cooling,omitempty"` // 模型名 → {until, reason}（按模型冷却）
     LastUsedAt      time.Time `json:"last_used_at,omitempty"`
+    LastCaller      string    `json:"last_caller,omitempty"` // 最近一次调用者会话标识（body user 或 X-Session-Id）
     LastCallCredits int64     `json:"last_call_credits,omitempty"`
 }
 ```
@@ -1630,11 +1633,14 @@ type AccountView struct {
     Until          string `json:"until"`
     Reason         string `json:"reason"`
     Disabled       bool   `json:"disabled"`
+    Paused         bool   `json:"paused"`     // 人工临时停用
     ErrCount       int    `json:"err_count"`
     LastCheckinOK  bool   `json:"last_checkin_ok"`
     LastCheckinAt  string `json:"last_checkin_at"`
     LastCheckinMsg string `json:"last_checkin_msg"`
     LastUsedAt     string `json:"last_used_at"`     // 空 = 从未调用
+    LastCaller     string `json:"last_caller"`      // 最近一次调用者会话标识
+    Callers        []string `json:"callers,omitempty"` // 当前绑定到该账号的会话列表
     LastCallCredits int64 `json:"last_call_credits"` // 上次调用时积分快照
     InUse          bool   `json:"in_use"`           // 由 LastUsedAt 在 inUseWindow 内推断
     ExpiresAt      int64  `json:"expires_at"`       // 凭证到期（Unix 秒，0=未知）

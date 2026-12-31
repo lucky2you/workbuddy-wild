@@ -624,6 +624,7 @@ type AccountView struct {
 	Until          string `json:"until"`
 	Reason         string `json:"reason"`
 	Disabled       bool   `json:"disabled"`
+	Paused         bool   `json:"paused"`
 	ErrCount       int    `json:"err_count"`
 	LastCheckinOK  bool   `json:"last_checkin_ok"`
 	LastCheckinAt  string `json:"last_checkin_at"`
@@ -631,6 +632,10 @@ type AccountView struct {
 
 	// LastUsedAt 最近一次被调用时间（空 = 从未调用）。
 	LastUsedAt string `json:"last_used_at"`
+	// LastCaller 最近一次调用的会话标识（空 = 未标识会话）。
+	LastCaller string `json:"last_caller"`
+	// Callers 当前绑定到该账号的会话标识（会话亲和绑定，可能为零个或多个）。
+	Callers []string `json:"callers,omitempty"`
 	// LastCallCredits 上次调用时的积分快照。
 	LastCallCredits int64 `json:"last_call_credits"`
 	// InUse 是否正在被调用（由 LastUsedAt 在 inUseWindow 内推断）。
@@ -687,12 +692,16 @@ func (a *App) accountViews() []AccountView {
 	now := time.Now()
 	out := make([]AccountView, 0, len(statuses))
 	for _, s := range statuses {
-		au := a.authByUID(s.UID)
+		rt, au := a.findRuntimeAuth(s.UID)
 		var expires int64
 		if au != nil {
 			expires = au.ExpiresAt
 		}
 		inUse := !s.LastUsedAt.IsZero() && now.Sub(s.LastUsedAt) < inUseWindow
+		var callers []string
+		if a.handler != nil && rt != nil {
+			callers = a.handler.SessionsFor(rt.Kind, s.UID)
+		}
 		out = append(out, AccountView{
 			UID:             s.UID,
 			Group:           a.accountGroup(s.UID),
@@ -702,11 +711,14 @@ func (a *App) accountViews() []AccountView {
 			Until:           fmtTime(s.Until),
 			Reason:          s.Reason,
 			Disabled:        s.Disabled,
+			Paused:          s.Paused,
 			ErrCount:        s.ErrCount,
 			LastCheckinOK:   s.LastCheckinOK,
 			LastCheckinAt:   fmtTime(s.LastCheckinAt),
 			LastCheckinMsg:  s.LastCheckinMsg,
 			LastUsedAt:      fmtTime(s.LastUsedAt),
+			LastCaller:      s.LastCaller,
+			Callers:         callers,
 			LastCallCredits: s.LastCallCredits,
 			InUse:           inUse,
 			ExpiresAt:       expires,
@@ -1078,6 +1090,12 @@ func (a *App) CheckinAll() []scheduler.CheckinResult {
 				log.Printf("checkin result platform=%s uid=%s ok=false msg=%s", rt.Kind, st.UID, res.Msg)
 				continue
 			}
+			if st.Paused {
+				res := scheduler.CheckinResult{UID: st.UID, Msg: "账号已停用"}
+				results = append(results, res)
+				log.Printf("checkin result platform=%s uid=%s ok=false msg=%s", rt.Kind, st.UID, res.Msg)
+				continue
+			}
 			res, err := rt.Scheduler.CheckinAccount(st.UID)
 			if err != nil {
 				res = scheduler.CheckinResult{UID: st.UID, Msg: err.Error()}
@@ -1122,6 +1140,9 @@ func (a *App) RefreshAll() {
 			continue
 		}
 		for _, st := range rt.Pool.List() {
+			if st.Disabled || st.Paused {
+				continue
+			}
 			au := rt.Pool.AuthByUID(st.UID)
 			if au == nil || au.AccessToken == "" {
 				continue
@@ -1150,6 +1171,25 @@ func (a *App) RemoveAccount(uid string) error {
 	rt.Pool.Remove(uid)
 	a.emitAccounts()
 	log.Printf("已删除账号 %s", shortUID(uid))
+	return nil
+}
+
+// SetAccountPaused 临时停用/恢复账号。停用只写 pool 状态，不删除 auth 凭证、
+// 不退出登录；停用期间账号不参与请求选号、自动签到与保活刷新，可随时恢复。
+func (a *App) SetAccountPaused(uid string, paused bool) error {
+	rt, au := a.findRuntimeAuth(uid)
+	if rt == nil || au == nil || rt.Pool == nil {
+		return fmt.Errorf("unknown account %s", uid)
+	}
+	if !rt.Pool.SetPaused(uid, paused) {
+		return fmt.Errorf("unknown account %s", uid)
+	}
+	if paused {
+		log.Printf("账号已临时停用 uid=%s platform=%s（保留凭证，不退出登录）", shortUID(uid), rt.Kind)
+	} else {
+		log.Printf("账号已恢复启用 uid=%s platform=%s", shortUID(uid), rt.Kind)
+	}
+	a.emitAccounts()
 	return nil
 }
 

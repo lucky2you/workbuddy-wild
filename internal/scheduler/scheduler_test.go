@@ -304,3 +304,32 @@ func TestCheckinAccountRecordsResult(t *testing.T) {
 		t.Error("want error for unknown uid")
 	}
 }
+
+func TestPausedAccountSkippedByScheduler(t *testing.T) {
+	f := &fakeUpstream{resourceRemain: 500}
+	srv := f.server()
+	defer srv.Close()
+
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1})
+	p.SetPaused("u1", true)
+	up := &upstream.Client{
+		HTTP:            srv.Client(),
+		ChatBaseCN:      srv.URL,
+		BillingBaseCN:   srv.URL,
+		ChatBaseGlobal:  srv.URL,
+		BillingBaseGlob: srv.URL,
+	}
+	s := New(Config{Pool: p, Upstream: up, CheckinHours: []int{9}, KeepaliveHours: []int{22}})
+	s.RunCheckinNow()
+	s.RunKeepaliveNow()
+	if f.checkinCalls.Load() != 0 {
+		t.Errorf("paused account should skip checkin, calls=%d", f.checkinCalls.Load())
+	}
+	if f.refreshCalls.Load() != 0 {
+		t.Errorf("paused account should skip keepalive, calls=%d", f.refreshCalls.Load())
+	}
+	if _, err := s.CheckinAccount("u1"); err == nil {
+		t.Error("manual checkin on paused account should fail")
+	}
+}
