@@ -13,7 +13,6 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -209,17 +208,6 @@ func newUUIDv4() string {
 
 func ugUUIDv4() string { return newUUIDv4() }
 
-func heliosHeader() string {
-	r := randBytes(2)
-	v := uint32(r[0]&0x7f) | uint32(r[1])<<8
-	head := make([]byte, 4)
-	binary.LittleEndian.PutUint32(head, v)
-	out := append(head, randBytes(32)...)
-	return base64.StdEncoding.EncodeToString(out)
-}
-
-func medusaHeader() string { return base64.StdEncoding.EncodeToString(randBytes(596)) }
-
 // applyV3Headers 设置 create_agent_task / interrupt 的完整客户端头集。
 // pin/at 非空时附加 Referer 与加密体配对头（interrupt 明文请求不带）。
 func applyV3Headers(req *http.Request, a *auth.Auth, pin, at string, atMs int64) {
@@ -266,8 +254,12 @@ func applyV3Headers(req *http.Request, a *auth.Auth, pin, at string, atMs int64)
 	h.Set("X-Lscbd-Aid", "787976")
 	h.Set("X-Lscbd-Platform", "windows")
 	h.Set("X-Ss-Dp", "787976")
-	h.Set("X-Helios", heliosHeader())
-	h.Set("X-Medusa", medusaHeader())
+	// 网关在看模型之前先校验这两个头（缺失或格式不对即 403 4011
+	// "access_rejected [U002]"，见 magpie-community/plugins#2998）：
+	// 必须用本请求的 trace/span 派生，X-Helios 形如 1:<trace>:<span>、
+	// X-Medusa 形如 m<span>；随机 blob 形式的头会被拒。
+	h.Set("X-Helios", "1:"+trace+":"+span)
+	h.Set("X-Medusa", "m"+span)
 	h.Set("X-Neptune", "-11|50:51:59:00:09")
 	h.Set("X-Custom-Trace-Id", trace)
 	h.Set("Traceparent", "00-"+trace+"-"+span+"-01")

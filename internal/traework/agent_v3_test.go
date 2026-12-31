@@ -1,8 +1,6 @@
 package traework
 
 import (
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -113,25 +111,23 @@ func TestBuildAgentV3Headers(t *testing.T) {
 	mustGet("X-Requested-At", "1790000000")
 	mustGet("X-Requested-At-Ms", "1790000000000")
 
-	helios, err := base64.StdEncoding.DecodeString(h.Get("X-Helios"))
-	if err != nil || len(helios) != 36 {
-		t.Fatalf("X-Helios len=%d err=%v", len(helios), err)
-	}
-	if v := binary.LittleEndian.Uint32(helios[:4]); v&0x7fff0000 != 0 {
-		t.Fatalf("X-Helios 高 15 bit 应为 0, got %#x", v)
-	}
-	medusa, err := base64.StdEncoding.DecodeString(h.Get("X-Medusa"))
-	if err != nil || len(medusa) != 596 {
-		t.Fatalf("X-Medusa len=%d err=%v", len(medusa), err)
-	}
+	// X-Helios / X-Medusa 必须与本请求的 trace/span 同源（网关校验，
+	// 格式不对即 403 4011 access_rejected [U002]，见 plugins#2998）。
 	trace := h.Get("X-Custom-Trace-Id")
 	if len(trace) != 32 {
 		t.Fatalf("trace len=%d", len(trace))
 	}
-	if got := h.Get("Traceparent"); !strings.HasPrefix(got, "00-"+trace+"-") || !strings.HasSuffix(got, "-01") {
+	parts := strings.Split(h.Get("X-Helios"), ":")
+	if len(parts) != 3 || parts[0] != "1" || parts[1] != trace || len(parts[2]) != 16 {
+		t.Fatalf("X-Helios=%q trace=%q", h.Get("X-Helios"), trace)
+	}
+	if got := h.Get("X-Medusa"); !strings.HasPrefix(got, "m") || len(got) != 17 || got[1:] != parts[2] {
+		t.Fatalf("X-Medusa=%q span=%q", got, parts[2])
+	}
+	if got := h.Get("Traceparent"); !strings.HasPrefix(got, "00-"+trace+"-"+parts[2]+"-01") {
 		t.Fatalf("traceparent=%q", got)
 	}
-	if got := h.Get("X-Flow-Traceparent"); !strings.HasPrefix(got, "04-"+trace+"-") || !strings.HasSuffix(got, "-01") {
+	if got := h.Get("X-Flow-Traceparent"); !strings.HasPrefix(got, "04-"+trace+"-"+parts[2]+"-01") {
 		t.Fatalf("flow traceparent=%q", got)
 	}
 	if got := h.Get("X-Tt-Trace-Id"); len(got) != 3+32+1+16+3 || !strings.HasPrefix(got, "00-") || !strings.HasSuffix(got, "-01") {
